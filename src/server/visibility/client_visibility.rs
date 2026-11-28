@@ -1,28 +1,33 @@
+use alloc::vec::Vec;
+
 use bevy::{
     ecs::entity::{EntityHashMap, EntityHashSet},
     platform::collections::hash_map::Entry,
     prelude::*,
 };
 
-use super::filters_mask::{FilterBit, FiltersMask};
+use super::{
+    filters_mask::{FilterBit, FiltersMask},
+    grants::{VisibilityWrite, release_grants},
+};
 
-/// Visibility as masks for a client.
+/// Per-client transient visibility state and compatibility write queue.
 ///
-/// Each bit corresponds to a visibility filter registered in the
-/// [`FilterRegistry`](super::registry::FilterRegistry). This allows
-/// us to avoid storing the filter data for every client.
+/// Actual per-entity visibility allow-lists are stored in
+/// [`VisibilityGrants`](super::grants::VisibilityGrants) and updated by
+/// [`VisibilityWriter`](super::grants::VisibilityWriter) (from
+/// [`AppVisibilityExt`](super::AppVisibilityExt) observers or manual scopes) and
+/// [`super::apply_visibility_writes`].
 ///
-/// Stores only entities that have some hidden data.
-///
-/// Automatically updated by observers from [`AppVisibilityExt`](super::AppVisibilityExt).
+/// Stores only per-pass `changed` and `lost` tracking plus writes queued via [`Self::set`].
+/// Removing, replacing, or despawning this component releases the client's grant entries from
+/// [`VisibilityGrants`](super::grants::VisibilityGrants) via an `on_discard` hook.
 #[derive(Component, Reflect, Default)]
+#[component(on_discard = release_grants)]
 pub struct ClientVisibility {
-    /// Entities with hidden data.
-    hidden: EntityHashMap<FiltersMask>,
-
-    /// Entities and bits that became set during this tick.
+    /// Entities and bits that became hidden for a holding client during this tick.
     ///
-    /// Stored redundantly to quickly iterate only over entities
+    /// Serves as the sole per-pass record used to quickly iterate only over entities
     /// with newly hidden data.
     lost: EntityHashMap<FiltersMask>,
 
@@ -31,10 +36,9 @@ pub struct ClientVisibility {
     /// Enumerated as a per-client candidate source in `collect_changes`.
     pub(crate) changed: EntityHashSet,
 
-    /// Entities that got a hidden entry since the server last collected them into
-    /// [`MayHaveDenyEntries`](super::MayHaveDenyEntries), which tells despawn cleanup to clear
-    /// entries of non-holders too.
-    new_hidden: EntityHashSet,
+    /// Writes queued via [`Self::set`], applied by [`super::apply_visibility_writes`].
+    #[reflect(ignore)]
+    queued: Vec<(Entity, FilterBit, bool)>,
 }
 
 impl ClientVisibility {
@@ -48,32 +52,78 @@ impl ClientVisibility {
         self.lost.drain()
     }
 
-    /// Returns whether any entity got a hidden entry since the last [`Self::drain_new_hidden`].
-    pub(crate) fn has_new_hidden(&self) -> bool {
-        !self.new_hidden.is_empty()
+    /// Returns the number of queued writes waiting to be applied.
+    pub(super) fn queued_len(&self) -> usize {
+        self.queued.len()
     }
 
-    /// Clears the entities that got a hidden entry, returning them as an iterator.
-    pub(crate) fn drain_new_hidden(&mut self) -> impl Iterator<Item = Entity> {
-        self.new_hidden.drain()
+    /// Drains queued writes for `client` matching `keep` into `out`, preserving call order and
+    /// retaining this component's buffer capacity.
+    pub(super) fn drain_queued_into(
+        &mut self,
+        client: Entity,
+        out: &mut Vec<VisibilityWrite>,
+        mut keep: impl FnMut(Entity) -> bool,
+    ) {
+        for (entity, bit, visible) in self.queued.drain(..) {
+            if keep(entity) {
+                out.push(VisibilityWrite {
+                    entity,
+                    client,
+                    bit,
+                    visible,
+                });
+            }
+        }
     }
 
-    /// Removes a despawned entity tracked by this client.
+    /// Drops any queued writes that have not been applied yet.
+    pub(crate) fn clear_queued(&mut self) {
+        self.queued.clear();
+    }
+
+    /// Removes a despawned entity tracked by this client's per-pass tables.
     pub(crate) fn remove_despawned(&mut self, entity: Entity) {
-        self.hidden.remove(&entity);
         self.lost.remove(&entity);
         self.changed.remove(&entity);
-        self.new_hidden.remove(&entity);
     }
 
     /**
-    Sets the visibility for a [`VisibilityScope`](crate::shared::replication::visibility::VisibilityScope) by updating
-    the associated filter bit on the given entity.
+    Queues a visibility update for a [`VisibilityScope`](crate::shared::replication::visibility::VisibilityScope)
+    associated with `bit` on `entity`.
 
-    Registered [`VisibilityFilter`](super::VisibilityFilter)s automatically call this method
-    on insertion and removal.
+    Prefer [`VisibilityWriter`](super::grants::VisibilityWriter) for manual scopes when you have
+    system access; [`Self::set`] is the compatibility queue for callers that only hold
+    `&mut ClientVisibility`.
 
-    This method can also be used to manually control visibility for bits registered via
+    Queued writes are grouped by `(entity, bit)` and applied in call order per client via the
+    shared allow-list merge in [`super::apply_visibility_writes`] at the start of
+    [`ServerSystems::Send`](crate::server::ServerSystems::Send). That set runs only while
+    [`ServerState::Running`](crate::shared::backend::ServerState::Running) and when
+    [`ServerTick`](crate::server::server_tick::ServerTick) changes, so queued writes persist across
+    no-send frames until the next send pass. Exiting `ServerState::Running` clears
+    [`VisibilityGrants`](super::grants::VisibilityGrants) and discards any unflushed queued writes
+    so restarting returns to visible-to-all; writes queued while stopped remain queued until the
+    next send pass after returning to `ServerState::Running`. Apps or test harnesses without
+    [`ServerPlugin`](crate::server::ServerPlugin) must run [`super::apply_visibility_writes`]
+    before reading [`VisibilityGrants`](super::grants::VisibilityGrants).
+
+    When a manual bit is already attached in [`VisibilityGrants`](super::grants::VisibilityGrants)
+    with some clients ungranted, newly added clients, including clients whose `ClientVisibility`
+    was removed and re-inserted, default to hidden on that bit and do not receive despawns for
+    held entities on re-insertion. If a grouped batch grants all current clients on an attached bit,
+    the bit is detached so future clients are visible by default. Manual bits written on
+    non-replicated entities without `TicksTracked` remain in
+    [`VisibilityGrants`](super::grants::VisibilityGrants) until removed or despawned as replicated.
+
+    Registered [`VisibilityFilter`](super::VisibilityFilter)s apply their changes immediately in
+    observers via [`VisibilityWriter`](super::grants::VisibilityWriter) instead of using this
+    queue, so queued writes always take effect after any filter observers that run before the next
+    [`ServerSystems::Send`](crate::server::ServerSystems::Send) pass. Avoid removing and
+    re-inserting a component on the same bit while a `false` write is still queued (including
+    across no-send frames), as the queued write runs after the re-insertion.
+
+    This method is used to manually control visibility for bits registered via
     [`FilterRegistry::register_scope`](super::registry::FilterRegistry::register_scope).
     This is useful when visibility needs to be updated only for specific entities or clients,
     because re-inserting a filter component would trigger recalculation of
@@ -167,89 +217,33 @@ impl ClientVisibility {
     ```
     */
     pub fn set(&mut self, entity: Entity, bit: FilterBit, visible: bool) {
-        if visible {
-            if let Entry::Occupied(mut mask) = self.hidden.entry(entity) {
-                if mask.get().contains(bit) {
-                    self.changed.insert(entity);
-                }
-                mask.get_mut().remove(bit);
-                if mask.get().is_empty() {
-                    mask.remove();
-                }
+        self.queued.push((entity, bit, visible));
+    }
 
-                if let Entry::Occupied(mut lost_mask) = self.lost.entry(entity) {
-                    lost_mask.get_mut().remove(bit);
-                    if lost_mask.get().is_empty() {
-                        lost_mask.remove();
-                    }
-                }
-            }
-        } else {
-            let mask = match self.hidden.entry(entity) {
-                Entry::Occupied(mask) => mask.into_mut(),
-                Entry::Vacant(mask) => {
-                    self.new_hidden.insert(entity);
-                    mask.insert(Default::default())
-                }
-            };
-            if !mask.contains(bit) {
-                self.changed.insert(entity);
-                mask.insert(bit);
-                self.lost.entry(entity).or_default().insert(bit);
+    /// Unconditionally records `entity` as changed and marks `bit` as lost in this tick.
+    pub(super) fn mark_hidden(&mut self, entity: Entity, bit: FilterBit) {
+        self.changed.insert(entity);
+        self.lost.entry(entity).or_default().insert(bit);
+    }
+
+    /// Unconditionally records `entity` as changed and clears `bit` from lost in this tick.
+    pub(super) fn mark_revealed(&mut self, entity: Entity, bit: FilterBit) {
+        self.changed.insert(entity);
+        if let Entry::Occupied(mut lost_mask) = self.lost.entry(entity) {
+            lost_mask.get_mut().remove(bit);
+            if lost_mask.get().is_empty() {
+                lost_mask.remove();
             }
         }
     }
 
-    /// Returns bits for all filters that affect visibility of the given entity.
+    /// Returns an empty mask; visibility is now stored in
+    /// [`VisibilityGrants`](super::grants::VisibilityGrants).
     ///
-    /// Single point where the send pass reads the visibility mask.
-    pub fn get(&self, entity: Entity) -> FiltersMask {
-        self.hidden.get(&entity).copied().unwrap_or_default()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn single() {
-        let mut visibility = ClientVisibility::default();
-
-        visibility.set(Entity::PLACEHOLDER, FilterBit::new(0), false);
-        assert!(!visibility.get(Entity::PLACEHOLDER).is_empty());
-        assert!(visibility.lost.contains_key(&Entity::PLACEHOLDER));
-
-        visibility.set(Entity::PLACEHOLDER, FilterBit::new(0), true);
-        assert!(visibility.get(Entity::PLACEHOLDER).is_empty());
-        assert!(!visibility.lost.contains_key(&Entity::PLACEHOLDER));
-    }
-
-    #[test]
-    fn multiple() {
-        let mut visibility = ClientVisibility::default();
-
-        visibility.set(Entity::PLACEHOLDER, FilterBit::new(0), false);
-        visibility.set(Entity::PLACEHOLDER, FilterBit::new(1), false);
-        assert!(!visibility.get(Entity::PLACEHOLDER).is_empty());
-        assert!(visibility.lost.contains_key(&Entity::PLACEHOLDER));
-
-        visibility.set(Entity::PLACEHOLDER, FilterBit::new(0), true);
-        assert!(!visibility.get(Entity::PLACEHOLDER).is_empty());
-        assert!(visibility.lost.contains_key(&Entity::PLACEHOLDER));
-
-        visibility.set(Entity::PLACEHOLDER, FilterBit::new(1), true);
-        assert!(visibility.get(Entity::PLACEHOLDER).is_empty());
-        assert!(!visibility.lost.contains_key(&Entity::PLACEHOLDER));
-    }
-
-    #[test]
-    fn already_visible() {
-        let mut visibility = ClientVisibility::default();
-        assert!(visibility.get(Entity::PLACEHOLDER).is_empty());
-
-        visibility.set(Entity::PLACEHOLDER, FilterBit::new(0), true);
-        assert!(visibility.get(Entity::PLACEHOLDER).is_empty());
-        assert!(!visibility.lost.contains_key(&Entity::PLACEHOLDER));
+    /// Kept for source compatibility with external callers such as `lightyear_replication`'s
+    /// `copy_manual_visibility`, which therefore no longer inherits manual scope bits.
+    #[deprecated(note = "visibility is stored in VisibilityGrants; use VisibilityGrants::hidden")]
+    pub fn get(&self, _entity: Entity) -> FiltersMask {
+        FiltersMask::default()
     }
 }

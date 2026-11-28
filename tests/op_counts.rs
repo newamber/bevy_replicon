@@ -8,12 +8,20 @@
 //! re-enumerated by a second source is deduplicated inside `plan_pair`, which still
 //! counts as a pair evaluation plus one ticks lookup but no visibility lookup.
 
-use bevy::{ecs::entity_disabling::Disabled, prelude::*, state::app::StatesPlugin};
+use bevy::{
+    ecs::{entity_disabling::Disabled, system::RunSystemOnce},
+    prelude::*,
+    state::app::StatesPlugin,
+};
 use bevy_replicon::{
     prelude::*,
     server::{
         ReplicationOps,
-        visibility::{client_visibility::ClientVisibility, registry::FilterRegistry},
+        visibility::{
+            client_visibility::ClientVisibility,
+            grants::{VisibilityGrants, VisibilityWriter},
+            registry::FilterRegistry,
+        },
     },
     shared::replication::registry::ReplicationRegistry,
     test_app::ServerTestAppExt,
@@ -254,6 +262,46 @@ fn is_visible_calls_latch_per_pass() {
 }
 
 #[test]
+fn grant_writes_latch_per_pass() {
+    let mut app = server_app();
+    let bit = app
+        .world_mut()
+        .resource_scope(|world, mut filter_registry: Mut<FilterRegistry>| {
+            world.resource_scope(|world, mut registry: Mut<ReplicationRegistry>| {
+                filter_registry.register_scope::<Entity>(
+                    world,
+                    &mut registry,
+                    ScopeLifetime::WhileVisible,
+                )
+            })
+        });
+    let entity = app.world_mut().spawn((Replicated, Value(0))).id();
+    let clients: Vec<_> = (0..3)
+        .map(|_| {
+            app.world_mut()
+                .spawn(ConnectedClient { max_size: 1200 })
+                .id()
+        })
+        .collect();
+
+    app.world_mut()
+        .run_system_once(move |mut writer: VisibilityWriter| {
+            writer.attach(entity, bit);
+            for &client in &clients {
+                writer.grant(entity, bit, client);
+            }
+        })
+        .unwrap();
+
+    app.update();
+    assert_eq!(app.world().resource::<ReplicationOps>().grant_writes, 3);
+
+    // No grant writes since the previous pass.
+    app.update();
+    assert_eq!(app.world().resource::<ReplicationOps>().grant_writes, 0);
+}
+
+#[test]
 fn signature_mappings() {
     let mut app = server_app();
     let client0 = app
@@ -332,8 +380,8 @@ fn despawn_and_component_removal() {
     assert_eq!(ops.pair_evaluations, 3 + 3 + 3);
     assert_eq!(ops.visibility_lookups, 3 + 3 + 3);
     assert_eq!(ops.client_ticks_lookups, 3 + 3 + 3);
-    // Nobody hid `despawned`, so the deny entry cleanup over all clients doesn't run.
-    assert_eq!(ops.deny_entry_cleanups, 0);
+    // Nobody hid `despawned`, so `VisibilityGrants` has no entries to clean up.
+    assert_eq!(ops.grant_cleanups, 0);
 }
 
 #[test]
@@ -362,13 +410,12 @@ fn despawn_visits_holders_only() {
     app.world_mut().despawn(entity);
     app.update();
     let ops = *app.world().resource::<ReplicationOps>();
-    // `collect_despawns` evaluates only the 3 holders.
+    // `collect_despawns` evaluates only the 3 holders and removes only the 3 grant entries
+    // from `VisibilityGrants` (`O(g)`), without visiting all 100 clients.
     assert_eq!(ops.pair_evaluations, 3);
     assert_eq!(ops.visibility_lookups, 3);
     assert_eq!(ops.client_ticks_lookups, 3);
-    // The 97 clients that hide the entity still have deny entries, so the cleanup visits all
-    // 100 clients.
-    assert_eq!(ops.deny_entry_cleanups, 100);
+    assert_eq!(ops.grant_cleanups, 3);
 }
 
 #[test]
@@ -407,12 +454,12 @@ fn despawn_without_client_visibility_visits_holders_only() {
 
     let ops = *app.world().resource::<ReplicationOps>();
     // `collect_despawns` evaluates only the 3 holders, looks up visibility only on the 1 with
-    // `ClientVisibility`, releases ticks on all 3, and skips the 52 clients without
-    // `ClientVisibility` during deny cleanup.
+    // `ClientVisibility`, releases ticks on all 3, and removes the 1 remaining grant entry
+    // (clients 0 and 1 already released theirs via the `on_discard` hook).
     assert_eq!(ops.pair_evaluations, 3);
     assert_eq!(ops.visibility_lookups, 1);
     assert_eq!(ops.client_ticks_lookups, 3);
-    assert_eq!(ops.deny_entry_cleanups, 48);
+    assert_eq!(ops.grant_cleanups, 1);
 
     for &client in &clients[0..2] {
         app.world_mut()
@@ -425,7 +472,52 @@ fn despawn_without_client_visibility_visits_holders_only() {
     assert_eq!(ops.pair_evaluations, 0);
     assert_eq!(ops.visibility_lookups, 0);
     assert_eq!(ops.client_ticks_lookups, 0);
-    assert_eq!(ops.deny_entry_cleanups, 0);
+    assert_eq!(ops.grant_cleanups, 0);
+}
+
+#[test]
+fn filter_grant_100_clients_stores_only_granted() {
+    let mut app = server_app();
+    app.add_visibility_filter::<OwnerOnly>();
+    for i in 0..100 {
+        let mut client = app.world_mut().spawn(ConnectedClient { max_size: 1200 });
+        if i < 3 {
+            client.insert(Owner);
+        }
+    }
+    // Drain initial `reevaluate_all` so the spawn pass isolates `new` source evaluation.
+    app.update();
+
+    let entity = app
+        .world_mut()
+        .spawn((Replicated, Value(0), OwnerOnly))
+        .id();
+    app.update();
+
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.is_visible_calls, 100);
+    assert_eq!(ops.grant_writes, 3);
+    assert_eq!(app.world().resource::<VisibilityGrants>().granted_len(), 3);
+    // Planning the new entity still evaluates all 100 clients.
+    assert_eq!(ops.pair_evaluations, 100);
+    assert_eq!(
+        app.world().resource::<ServerMessages>().iter_sent().count(),
+        3
+    );
+
+    // Mutating the entity only evaluates the 3 holders.
+    app.world_mut()
+        .resource_mut::<ServerMessages>()
+        .drain_sent()
+        .for_each(drop);
+    app.world_mut().get_mut::<Value>(entity).unwrap().0 = 1;
+    app.update();
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 3);
+    assert_eq!(
+        app.world().resource::<ServerMessages>().iter_sent().count(),
+        3
+    );
 }
 
 #[test]

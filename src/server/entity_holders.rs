@@ -3,7 +3,9 @@
 //! A client "holds" an entity exactly while the entity is in its `ClientTicks`, which is not the
 //! same as visibility: an entity hidden with a lifetime longer than
 //! [`ScopeLifetime::WhileVisible`](crate::prelude::ScopeLifetime::WhileVisible) stays held.
-//! Despawn cleanup uses [`EntityHolders`] to visit only the clients that hold an entity.
+//! Despawn cleanup uses [`EntityHolders`] to visit only the clients that hold an entity and
+//! [`VisibilityGrants`](super::visibility::grants::VisibilityGrants) to clear grant entries in
+//! `O(g)` without visiting all clients.
 
 use core::mem;
 
@@ -241,7 +243,7 @@ mod tests {
         prelude::*,
         server::replication_messages::updates::Updates,
         server::visibility::{
-            MayHaveDenyEntries, client_visibility::ClientVisibility, filters_mask::FilterBit,
+            client_visibility::ClientVisibility, filters_mask::FilterBit, grants::VisibilityGrants,
             registry::FilterRegistry,
         },
         shared::replication::registry::ReplicationRegistry,
@@ -343,9 +345,16 @@ mod tests {
     #[test]
     fn unreplicated_despawn_releases_holders() {
         let mut app = server_app();
+        let bit = register_entity_scope(&mut app, ScopeLifetime::WhileVisible);
         let client = spawn_client(&mut app);
+        let hider = spawn_client(&mut app);
         let entity = app.world_mut().spawn((Replicated, Value(0))).id();
+        app.world_mut()
+            .get_mut::<ClientVisibility>(hider)
+            .unwrap()
+            .set(entity, bit, false);
         app.update();
+        assert!(!has_no_visibility_entry(&app, entity));
 
         app.world_mut().entity_mut(entity).remove::<Replicated>();
         app.world_mut().despawn(entity);
@@ -356,8 +365,14 @@ mod tests {
                 .unwrap()
                 .holds(entity)
         );
+        assert!(has_no_visibility_entry(&app, entity));
+        assert!(app.world().resource::<VisibilityGrants>().is_empty());
 
         check(&mut app);
+        #[cfg(debug_assertions)]
+        app.world_mut()
+            .run_system_once(crate::server::visibility::grants::check_visibility_grants)
+            .unwrap();
     }
 
     #[test]
@@ -595,18 +610,8 @@ mod tests {
         app.world_mut().despawn(entity);
         app.update();
 
-        assert!(
-            app.world()
-                .get::<ClientVisibility>(hider_kept)
-                .unwrap()
-                .get(entity)
-                .is_empty()
-        );
-        assert!(
-            !app.world()
-                .resource::<MayHaveDenyEntries>()
-                .contains(&entity)
-        );
+        assert!(app.world().get::<ClientVisibility>(hider_kept).is_some());
+        assert!(has_no_visibility_entry(&app, entity));
 
         check(&mut app);
     }
@@ -619,8 +624,8 @@ mod tests {
         let entity = app.world_mut().spawn((Replicated, Value(0))).id();
         app.update();
 
-        // The hider joins with the entity hidden and never holds it, so only its deny entry
-        // needs cleanup; it is marked by the send pass that processes the despawn.
+        // The hider joins with the entity hidden and never holds it, so only `holder`'s grant
+        // entry needs cleanup when the send pass processes the despawn.
         let mut visibility = ClientVisibility::default();
         visibility.set(entity, bit, false);
         let hider = app
@@ -631,18 +636,15 @@ mod tests {
         app.update();
 
         assert!(!app.world().get::<ClientTicks>(hider).unwrap().holds(entity));
-
-        for client in [holder, hider] {
-            let visibility = app.world().get::<ClientVisibility>(client).unwrap();
-            assert!(visibility.get(entity).is_empty());
-        }
-        assert!(
-            !app.world()
-                .resource::<MayHaveDenyEntries>()
-                .contains(&entity)
-        );
+        assert!(app.world().get::<ClientVisibility>(holder).is_some());
+        assert!(has_no_visibility_entry(&app, entity));
 
         check(&mut app);
+    }
+
+    fn has_no_visibility_entry(app: &App, entity: Entity) -> bool {
+        let grants = app.world().resource::<VisibilityGrants>();
+        grants.attached(entity).is_empty() && grants.granted(entity).next().is_none()
     }
 
     #[test]

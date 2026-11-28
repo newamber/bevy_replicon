@@ -1,33 +1,21 @@
 pub mod client_visibility;
 pub mod filters_mask;
+pub mod grants;
 pub mod registry;
 
 use bevy::prelude::*;
 use log::debug;
 
 use crate::{
-    server::{
-        allow_disabling::AllowDisabling,
-        ops::{OpsParam, ReplicationOp},
-    },
+    server::allow_disabling::AllowDisabling,
     shared::replication::{
         registry::ReplicationRegistry,
         visibility::{FilterScope, VisibilityFilter},
     },
 };
 use client_visibility::ClientVisibility;
+use grants::{VisibilityWrite, VisibilityWriteQueue, VisibilityWriter};
 use registry::FilterRegistry;
-
-/// Entities that may have a deny entry in some client's [`ClientVisibility`].
-///
-/// Collected from all clients at the start of each send pass and dropped when the entity is
-/// despawned. Despawn cleanup clears the visibility and priority entries of every client only
-/// for these entities; for the rest it visits only the clients that hold the entity. An entity
-/// that becomes visible again stays marked until it despawns, so the set errs on the side of a
-/// full cleanup. Non-replicated entities hidden through [`ClientVisibility::set`] stay marked, like
-/// their entries in [`ClientVisibility`].
-#[derive(Resource, Default, Deref, DerefMut)]
-pub(crate) struct MayHaveDenyEntries(bevy::ecs::entity::EntityHashSet);
 
 /// Remote visibility functions for [`App`].
 pub trait AppVisibilityExt {
@@ -36,6 +24,10 @@ pub trait AppVisibilityExt {
 
     This component must be inserted on replicated entities and will be evaluated
     against [`VisibilityFilter::ClientComponent`] on authorized client entities.
+
+    Results are stored in [`VisibilityGrants`](grants::VisibilityGrants) via
+    [`VisibilityWriter`]; filters that evaluate to `true` for all current clients keep zero
+    per-entity storage.
 
     If [`VisibilityFilter::is_visible`] returns `false` for this component on a
     client entity, the associated [`VisibilityFilter::Scope`] (entity or components)
@@ -54,7 +46,8 @@ pub trait AppVisibilityExt {
     To keep the representation compact, the total number of registered filters cannot exceed [`u32::BITS`].
     But a filter can itself represent multiple flags using a bitmask. See the example in [`VisibilityFilter`].
 
-    See also [`ClientVisibility::set`] for manual visibility control.
+    See also [`VisibilityWriter`] (and [`VisibilityGrants`](grants::VisibilityGrants)) for manual
+    visibility control.
 
     # Examples
 
@@ -115,10 +108,6 @@ impl AppVisibilityExt for App {
                 })
             });
 
-        // The observers count filter evaluations, also in apps without `ServerPlugin`.
-        #[cfg(feature = "op_counters")]
-        self.init_resource::<super::ReplicationOps>();
-
         self.add_observer(update_for_new_clients::<F>)
             .add_observer(on_insert::<F>)
             .add_observer(on_client_insert::<F>)
@@ -127,85 +116,122 @@ impl AppVisibilityExt for App {
     }
 }
 
+/// Applies visibility writes queued via [`ClientVisibility::set`].
+///
+/// Automatically scheduled at the start of [`ServerSystems::Send`](super::ServerSystems::Send),
+/// which runs while [`ServerState::Running`](crate::shared::backend::ServerState::Running) when
+/// [`ServerTick`](super::server_tick::ServerTick) changes; exiting `Running` clears
+/// [`VisibilityGrants`](grants::VisibilityGrants) and discards unflushed queued writes so
+/// restarting returns to visible-to-all. Apps or test harnesses without
+/// [`ServerPlugin`](super::ServerPlugin) must run this system before reading
+/// [`VisibilityGrants`](grants::VisibilityGrants); [`VisibilityGrants`](grants::VisibilityGrants)
+/// is initialized by [`ServerPlugin`](super::ServerPlugin),
+/// [`FilterRegistry::register_scope`](registry::FilterRegistry::register_scope), and
+/// [`AppVisibilityExt::add_visibility_filter`].
+pub fn apply_visibility_writes(mut queue: VisibilityWriteQueue) {
+    queue.apply();
+}
+
 fn update_for_new_clients<F: VisibilityFilter>(
     insert: On<Insert<ClientVisibility>>,
     registry: Res<FilterRegistry>,
-    mut clients: Query<(&mut ClientVisibility, Option<&F::ClientComponent>), AllowDisabling>,
+    clients: Query<Option<&F::ClientComponent>, (With<ClientVisibility>, AllowDisabling)>,
     entities: Query<(Entity, &F), (Without<ClientVisibility>, AllowDisabling)>,
-    mut ops: OpsParam,
+    mut writer: VisibilityWriter,
 ) {
-    if let Ok((mut visibility, client_component)) = clients.get_mut(insert.entity) {
-        let bit = registry.bit::<F>();
-        for (entity, component) in &entities {
-            ops.record(ReplicationOp::IsVisibleCall, 1);
-            let visible = component.is_visible(insert.entity, client_component);
-            debug!(
-                "evaluating `{}` for new client `{}` for entity `{entity}` to `{visible}`",
-                ShortName::of::<F>(),
-                insert.entity,
-            );
-            visibility.set(entity, bit, visible);
+    let Ok(client_component) = clients.get(insert.entity) else {
+        return;
+    };
+
+    let bit = registry.bit::<F>();
+    let mut calls = 0;
+    writer.write_many(entities.iter().map(|(entity, component)| {
+        calls += 1;
+        let visible = component.is_visible(insert.entity, client_component);
+        debug!(
+            "evaluating `{}` for new client `{}` for entity `{entity}` to `{visible}`",
+            ShortName::of::<F>(),
+            insert.entity,
+        );
+        VisibilityWrite {
+            entity,
+            client: insert.entity,
+            bit,
+            visible,
         }
-    }
+    }));
+    writer.record_is_visible(calls);
 }
 
 fn on_insert<F: VisibilityFilter>(
     insert: On<Insert<F>>,
     registry: Res<FilterRegistry>,
     entities: Query<(Entity, &F), (Without<ClientVisibility>, AllowDisabling)>,
-    mut clients: Query<
-        (Entity, Option<&F::ClientComponent>, &mut ClientVisibility),
-        AllowDisabling,
-    >,
-    mut ops: OpsParam,
+    clients: Query<(Entity, Option<&F::ClientComponent>), (With<ClientVisibility>, AllowDisabling)>,
+    mut writer: VisibilityWriter,
 ) {
     // `F` and `F::ClientComponent` could be the same,
-    // so we need to ensure that it was not inserted into a client
+    // so we need to ensure that it was not inserted into a client.
     if clients.contains(insert.entity) {
         return;
     }
 
     let bit = registry.bit::<F>();
     let (entity, component) = entities.get(insert.entity).unwrap();
-    for (client, client_component, mut visibility) in &mut clients {
-        ops.record(ReplicationOp::IsVisibleCall, 1);
+    let mut calls = 0;
+    writer.write_many(clients.iter().map(|(client, client_component)| {
+        calls += 1;
         let visible = component.is_visible(client, client_component);
         debug!(
             "evaluating inserted `{}` to entity `{entity}` for client `{client}` to `{visible}`",
             ShortName::of::<F>(),
         );
-        visibility.set(insert.entity, bit, visible);
-    }
+        VisibilityWrite {
+            entity,
+            client,
+            bit,
+            visible,
+        }
+    }));
+    writer.record_is_visible(calls);
 }
 
 fn on_client_insert<F: VisibilityFilter>(
     insert: On<Insert<F::ClientComponent>>,
     registry: Res<FilterRegistry>,
-    mut clients: Query<(&F::ClientComponent, &mut ClientVisibility), AllowDisabling>,
+    clients: Query<&F::ClientComponent, (With<ClientVisibility>, AllowDisabling)>,
     entities: Query<(Entity, &F), (Without<ClientVisibility>, AllowDisabling)>,
-    mut ops: OpsParam,
+    mut writer: VisibilityWriter,
 ) {
-    let Ok((client_component, mut visibility)) = clients.get_mut(insert.entity) else {
+    let Ok(client_component) = clients.get(insert.entity) else {
         return;
     };
 
     let bit = registry.bit::<F>();
-    for (entity, component) in &entities {
-        ops.record(ReplicationOp::IsVisibleCall, 1);
+    let mut calls = 0;
+    writer.write_many(entities.iter().map(|(entity, component)| {
+        calls += 1;
         let visible = component.is_visible(insert.entity, Some(client_component));
         debug!(
             "evaluating inserted `{}` to client `{}` for entity `{entity}` to `{visible}`",
             ShortName::of::<F>(),
             insert.entity
         );
-        visibility.set(entity, bit, visible);
-    }
+        VisibilityWrite {
+            entity,
+            client: insert.entity,
+            bit,
+            visible,
+        }
+    }));
+    writer.record_is_visible(calls);
 }
 
 fn on_remove<F: VisibilityFilter>(
     remove: On<Remove<F>>,
     registry: Res<FilterRegistry>,
-    mut clients: Query<&mut ClientVisibility, AllowDisabling>,
+    clients: Query<(), (With<ClientVisibility>, AllowDisabling)>,
+    mut writer: VisibilityWriter,
 ) {
     // `F` and `F::ClientComponent` could be the same,
     // so we need to ensure that it wasn't removed from a client.
@@ -226,21 +252,19 @@ fn on_remove<F: VisibilityFilter>(
         ShortName::of::<F>(),
         remove.entity
     );
-    for mut visibility in &mut clients {
-        visibility.set(remove.entity, bit, true);
-    }
+    writer.detach(remove.entity, bit);
 }
 
 fn on_client_remove<F: VisibilityFilter>(
     remove: On<Remove<F::ClientComponent>>,
     registry: Res<FilterRegistry>,
-    mut clients: Query<&mut ClientVisibility, AllowDisabling>,
+    clients: Query<(), (With<ClientVisibility>, AllowDisabling)>,
     entities: Query<(Entity, &F), (Without<ClientVisibility>, AllowDisabling)>,
-    mut ops: OpsParam,
+    mut writer: VisibilityWriter,
 ) {
-    let Ok(mut visibility) = clients.get_mut(remove.entity) else {
+    if !clients.contains(remove.entity) {
         return;
-    };
+    }
 
     if remove.trigger().new_archetype.is_none() {
         // The entity was despawned and will be removed from the visibility list
@@ -250,16 +274,23 @@ fn on_client_remove<F: VisibilityFilter>(
     }
 
     let bit = registry.bit::<F>();
-    for (entity, component) in &entities {
-        ops.record(ReplicationOp::IsVisibleCall, 1);
+    let mut calls = 0;
+    writer.write_many(entities.iter().map(|(entity, component)| {
+        calls += 1;
         let visible = component.is_visible(remove.entity, None);
         debug!(
             "evaluating removed `{}` from client `{}` for entity `{entity}` to `{visible}`",
             ShortName::of::<F>(),
             remove.entity
         );
-        visibility.set(entity, bit, visible);
-    }
+        VisibilityWrite {
+            entity,
+            client: remove.entity,
+            bit,
+            visible,
+        }
+    }));
+    writer.record_is_visible(calls);
 }
 
 #[cfg(test)]
@@ -269,7 +300,16 @@ mod tests {
     use bevy::ecs::entity_disabling::Disabled;
 
     use super::*;
-    use crate::shared::replication::visibility::ScopeLifetime;
+    use crate::{
+        server::visibility::{filters_mask::FiltersMask, grants::VisibilityGrants},
+        shared::replication::visibility::ScopeLifetime,
+    };
+
+    fn hidden(app: &App, client: Entity, entity: Entity) -> FiltersMask {
+        app.world()
+            .resource::<VisibilityGrants>()
+            .hidden(entity, client)
+    }
 
     #[test]
     fn after_clients() {
@@ -288,29 +328,15 @@ mod tests {
         let entity2 = app.world_mut().spawn(EntityFilter).id();
 
         let registry = app.world().resource::<FilterRegistry>();
-        let visibility1 = app.world().get::<ClientVisibility>(client1).unwrap();
         assert!(
-            !visibility1
-                .get(entity1)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
+            !hidden(&app, client1, entity1).hides_entity(registry, ScopeLifetime::WhileVisible)
         );
         assert!(
-            !visibility1
-                .get(entity2)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
+            !hidden(&app, client1, entity2).hides_entity(registry, ScopeLifetime::WhileVisible)
         );
 
-        let visibility2 = app.world().get::<ClientVisibility>(client2).unwrap();
-        assert!(
-            visibility2
-                .get(entity1)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
-        );
-        assert!(
-            visibility2
-                .get(entity2)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
-        );
+        assert!(hidden(&app, client2, entity1).hides_entity(registry, ScopeLifetime::WhileVisible));
+        assert!(hidden(&app, client2, entity2).hides_entity(registry, ScopeLifetime::WhileVisible));
     }
 
     #[test]
@@ -330,29 +356,15 @@ mod tests {
         let client2 = app.world_mut().spawn(ClientVisibility::default()).id();
 
         let registry = app.world().resource::<FilterRegistry>();
-        let visibility1 = app.world().get::<ClientVisibility>(client1).unwrap();
         assert!(
-            !visibility1
-                .get(entity1)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
+            !hidden(&app, client1, entity1).hides_entity(registry, ScopeLifetime::WhileVisible)
         );
         assert!(
-            !visibility1
-                .get(entity2)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
+            !hidden(&app, client1, entity2).hides_entity(registry, ScopeLifetime::WhileVisible)
         );
 
-        let visibility2 = app.world().get::<ClientVisibility>(client2).unwrap();
-        assert!(
-            visibility2
-                .get(entity1)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
-        );
-        assert!(
-            visibility2
-                .get(entity2)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
-        );
+        assert!(hidden(&app, client2, entity1).hides_entity(registry, ScopeLifetime::WhileVisible));
+        assert!(hidden(&app, client2, entity2).hides_entity(registry, ScopeLifetime::WhileVisible));
     }
 
     #[test]
@@ -374,19 +386,8 @@ mod tests {
             .insert(ClientVisibility::default());
 
         let registry = app.world().resource::<FilterRegistry>();
-        let visibility = app.world().get::<ClientVisibility>(client1).unwrap();
-        assert!(
-            !visibility
-                .get(entity)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
-        );
-
-        let visibility = app.world().get::<ClientVisibility>(client2).unwrap();
-        assert!(
-            visibility
-                .get(entity)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
-        );
+        assert!(!hidden(&app, client1, entity).hides_entity(registry, ScopeLifetime::WhileVisible));
+        assert!(hidden(&app, client2, entity).hides_entity(registry, ScopeLifetime::WhileVisible));
     }
 
     #[test]
@@ -403,35 +404,16 @@ mod tests {
         let client = app.world_mut().spawn(ClientVisibility::default()).id();
 
         let registry = app.world().resource::<FilterRegistry>();
-        let visibility = app.world().get::<ClientVisibility>(client).unwrap();
-
-        assert!(
-            visibility
-                .get(entity1)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
-        );
-        assert!(
-            visibility
-                .get(entity2)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
-        );
+        assert!(hidden(&app, client, entity1).hides_entity(registry, ScopeLifetime::WhileVisible));
+        assert!(hidden(&app, client, entity2).hides_entity(registry, ScopeLifetime::WhileVisible));
 
         app.world_mut()
             .entity_mut(client)
             .insert((SelfFilter, ClientFilter));
 
         let registry = app.world().resource::<FilterRegistry>();
-        let visibility = app.world().get::<ClientVisibility>(client).unwrap();
-        assert!(
-            !visibility
-                .get(entity1)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
-        );
-        assert!(
-            !visibility
-                .get(entity2)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
-        );
+        assert!(!hidden(&app, client, entity1).hides_entity(registry, ScopeLifetime::WhileVisible));
+        assert!(!hidden(&app, client, entity2).hides_entity(registry, ScopeLifetime::WhileVisible));
     }
 
     #[test]
@@ -455,17 +437,8 @@ mod tests {
             .id();
 
         let registry = app.world().resource::<FilterRegistry>();
-        let visibility = app.world().get::<ClientVisibility>(client).unwrap();
-        assert!(
-            !visibility
-                .get(entity1)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
-        );
-        assert!(
-            !visibility
-                .get(entity2)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
-        );
+        assert!(!hidden(&app, client, entity1).hides_entity(registry, ScopeLifetime::WhileVisible));
+        assert!(!hidden(&app, client, entity2).hides_entity(registry, ScopeLifetime::WhileVisible));
     }
 
     #[test]
@@ -485,17 +458,8 @@ mod tests {
             .id();
 
         let registry = app.world().resource::<FilterRegistry>();
-        let visibility = app.world().get::<ClientVisibility>(client).unwrap();
-        assert!(
-            visibility
-                .get(entity1)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
-        );
-        assert!(
-            visibility
-                .get(entity2)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
-        );
+        assert!(hidden(&app, client, entity1).hides_entity(registry, ScopeLifetime::WhileVisible));
+        assert!(hidden(&app, client, entity2).hides_entity(registry, ScopeLifetime::WhileVisible));
     }
 
     #[test]
@@ -517,48 +481,21 @@ mod tests {
         let entity = app.world_mut().spawn((SelfFilter, EntityFilter)).id();
 
         let registry = app.world().resource::<FilterRegistry>();
-        let visibility1 = app.world().get::<ClientVisibility>(client1).unwrap();
-        assert!(
-            !visibility1
-                .get(entity)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
-        );
-
-        let visibility2 = app.world().get::<ClientVisibility>(client2).unwrap();
-        assert!(
-            visibility2
-                .get(entity)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
-        );
+        assert!(!hidden(&app, client1, entity).hides_entity(registry, ScopeLifetime::WhileVisible));
+        assert!(hidden(&app, client2, entity).hides_entity(registry, ScopeLifetime::WhileVisible));
 
         // Hide entity from the first client too.
         app.world_mut().entity_mut(client1).remove::<ClientFilter>();
 
         let registry = app.world().resource::<FilterRegistry>();
-        let visibility1 = app.world().get::<ClientVisibility>(client1).unwrap();
-        assert!(
-            visibility1
-                .get(entity)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
-        );
+        assert!(hidden(&app, client1, entity).hides_entity(registry, ScopeLifetime::WhileVisible));
 
         // Relax visibility constraints to make it visible to both.
         app.world_mut().entity_mut(entity).remove::<EntityFilter>();
 
         let registry = app.world().resource::<FilterRegistry>();
-        let visibility1 = app.world().get::<ClientVisibility>(client1).unwrap();
-        assert!(
-            !visibility1
-                .get(entity)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
-        );
-
-        let visibility2 = app.world().get::<ClientVisibility>(client2).unwrap();
-        assert!(
-            !visibility2
-                .get(entity)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
-        );
+        assert!(!hidden(&app, client1, entity).hides_entity(registry, ScopeLifetime::WhileVisible));
+        assert!(!hidden(&app, client2, entity).hides_entity(registry, ScopeLifetime::WhileVisible));
     }
 
     #[test]
@@ -596,29 +533,15 @@ mod tests {
             .id();
 
         let registry = app.world().resource::<FilterRegistry>();
-        let visibility1 = app.world().get::<ClientVisibility>(client1).unwrap();
         assert!(
-            !visibility1
-                .get(entity1)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
+            !hidden(&app, client1, entity1).hides_entity(registry, ScopeLifetime::WhileVisible)
         );
         assert!(
-            !visibility1
-                .get(entity2)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
+            !hidden(&app, client1, entity2).hides_entity(registry, ScopeLifetime::WhileVisible)
         );
 
-        let visibility2 = app.world().get::<ClientVisibility>(client2).unwrap();
-        assert!(
-            visibility2
-                .get(entity1)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
-        );
-        assert!(
-            visibility2
-                .get(entity2)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
-        );
+        assert!(hidden(&app, client2, entity1).hides_entity(registry, ScopeLifetime::WhileVisible));
+        assert!(hidden(&app, client2, entity2).hides_entity(registry, ScopeLifetime::WhileVisible));
 
         app.world_mut()
             .entity_mut(client2)
@@ -629,32 +552,23 @@ mod tests {
         let entity3 = app.world_mut().spawn((SelfFilter, D::default())).id();
 
         let registry = app.world().resource::<FilterRegistry>();
-        let visibility1 = app.world().get::<ClientVisibility>(client1).unwrap();
         for entity in [entity1, entity2, entity3] {
             assert!(
-                visibility1
-                    .get(entity)
-                    .hides_entity(registry, ScopeLifetime::WhileVisible)
+                hidden(&app, client1, entity).hides_entity(registry, ScopeLifetime::WhileVisible)
             );
         }
 
-        let visibility2 = app.world().get::<ClientVisibility>(client2).unwrap();
         for entity in [entity1, entity2, entity3] {
             assert!(
-                !visibility2
-                    .get(entity)
-                    .hides_entity(registry, ScopeLifetime::WhileVisible)
+                !hidden(&app, client2, entity).hides_entity(registry, ScopeLifetime::WhileVisible)
             );
         }
 
         app.world_mut().entity_mut(entity2).remove::<EntityFilter>();
 
         let registry = app.world().resource::<FilterRegistry>();
-        let visibility1 = app.world().get::<ClientVisibility>(client1).unwrap();
         assert!(
-            !visibility1
-                .get(entity2)
-                .hides_entity(registry, ScopeLifetime::WhileVisible)
+            !hidden(&app, client1, entity2).hides_entity(registry, ScopeLifetime::WhileVisible)
         );
     }
 

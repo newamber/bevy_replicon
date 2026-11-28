@@ -15,7 +15,8 @@ pub(crate) enum ReplicationOp {
     DiffSerialization,
     ScannedEntity,
     IsVisibleCall,
-    DenyEntryCleanup,
+    GrantCleanup,
+    GrantWrite,
 }
 
 /// Operation counts of the last server send pass ([`ServerSystems::Send`](super::ServerSystems::Send)).
@@ -34,7 +35,7 @@ pub struct ReplicationOps {
     /// `(entity, client)` pairs whose visibility or tick state is evaluated by the collection
     /// systems, including the clients checked by the change pre-check.
     pub pair_evaluations: u64,
-    /// [`ClientVisibility::get`](super::visibility::client_visibility::ClientVisibility::get)
+    /// [`VisibilityGrants::hidden`](super::visibility::grants::VisibilityGrants::hidden)
     /// mask lookups.
     pub visibility_lookups: u64,
     /// Entity lookups in a client's `ClientTicks` table.
@@ -47,20 +48,36 @@ pub struct ReplicationOps {
     pub scanned_entities: u64,
     /// `VisibilityFilter::is_visible` calls since the previous send pass.
     pub is_visible_calls: u64,
-    /// Clients visited to clear visibility and priority entries for a despawned entity that
-    /// some client may have hidden; not counted as pair evaluations.
-    pub deny_entry_cleanups: u64,
+    /// Grant entries removed from [`VisibilityGrants`](super::visibility::grants::VisibilityGrants)
+    /// when despawning entities (the entity's grant list length `g`); not counted as pair
+    /// evaluations.
+    pub grant_cleanups: u64,
+    /// Allow-list entry mask updates applied via
+    /// [`VisibilityWriter`](super::visibility::grants::VisibilityWriter) since the previous send
+    /// pass.
+    ///
+    /// Counts every `(entity, client)` entry whose stored granted mask changed in a storage
+    /// operation (including materialization,
+    /// [`VisibilityWriter::detach`](super::visibility::grants::VisibilityWriter::detach), and
+    /// [`VisibilityWriter::write_many`](super::visibility::grants::VisibilityWriter::write_many)
+    /// auto-detach). No-ops that leave all stored granted masks unchanged (such as `attach`,
+    /// duplicate `attach`, redundant `grant` or `revoke`, and `detach` of an unattached bit)
+    /// contribute 0.
+    pub grant_writes: u64,
     pending_is_visible_calls: u64,
+    pending_grant_writes: u64,
 }
 
 #[cfg(feature = "op_counters")]
 impl ReplicationOps {
-    /// Resets the counters for a new send pass and latches the `is_visible` calls made since
-    /// the previous one.
+    /// Resets the counters for a new send pass and latches the `is_visible` calls and
+    /// allow-list grant writes made since the previous one.
     pub(crate) fn begin_send_pass(&mut self) {
         let is_visible_calls = self.pending_is_visible_calls;
+        let grant_writes = self.pending_grant_writes;
         *self = Self {
             is_visible_calls,
+            grant_writes,
             ..Default::default()
         };
     }
@@ -75,7 +92,8 @@ impl ReplicationOps {
             ReplicationOp::DiffSerialization => &mut self.diff_serializations,
             ReplicationOp::ScannedEntity => &mut self.scanned_entities,
             ReplicationOp::IsVisibleCall => &mut self.pending_is_visible_calls,
-            ReplicationOp::DenyEntryCleanup => &mut self.deny_entry_cleanups,
+            ReplicationOp::GrantCleanup => &mut self.grant_cleanups,
+            ReplicationOp::GrantWrite => &mut self.pending_grant_writes,
         };
         *counter += count;
     }

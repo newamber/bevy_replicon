@@ -3,7 +3,7 @@ use bevy::{
     utils::{TypeIdHashMap, TypeIdHashMapExt},
 };
 
-use super::{FilterScope, filters_mask::FilterBit};
+use super::{FilterScope, filters_mask::FilterBit, grants::VisibilityGrants};
 use crate::{
     prelude::*,
     shared::replication::{registry::ReplicationRegistry, visibility::VisibilityScope},
@@ -45,8 +45,13 @@ impl FilterRegistry {
     /// Registers a new visibility scope and returns the [`FilterBit`] assigned to it.
     ///
     /// The returned bit should be managed manually via
-    /// [`ClientVisibility::set`](super::client_visibility::ClientVisibility::set) to
-    /// control visibility.
+    /// [`VisibilityWriter`](super::grants::VisibilityWriter) (or the compatibility queue
+    /// [`ClientVisibility::set`](super::client_visibility::ClientVisibility::set)) to control
+    /// visibility.
+    ///
+    /// Initializes [`VisibilityGrants`] (and [`ReplicationOps`](crate::server::ReplicationOps)
+    /// when `op_counters` is enabled) so apps and test harnesses without [`ServerPlugin`] can
+    /// evaluate visibility immediately.
     ///
     /// # Panics
     ///
@@ -60,6 +65,10 @@ impl FilterRegistry {
         if self.scopes.len() >= u32::BITS as usize {
             panic!("number of visibility scopes can't exceed {}", u32::BITS);
         }
+
+        world.init_resource::<VisibilityGrants>();
+        #[cfg(feature = "op_counters")]
+        world.init_resource::<crate::server::ReplicationOps>();
 
         let bit = FilterBit::new(self.scopes.len() as u8);
         let scope = S::visibility_scope(world, registry);

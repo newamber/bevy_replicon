@@ -175,6 +175,14 @@ required-features = ["client", "server"]
 name = "userdata"
 required-features = ["client", "server"]
 
+[[test]]
+name = "visibility"
+required-features = ["client", "server"]
+
+[[test]]
+name = "visibility_grants"
+required-features = ["client", "server"]
+
 [lints.clippy]
 type_complexity = "allow"
 too_many_arguments = "allow"

@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `op_counters` feature with `server::ReplicationOps` resource that counts the operations of each send pass. Development-only, the crate fails to compile with it when `debug_assertions` are disabled.
+- `VisibilityWriter` system param to attach visibility bits to an entity and grant or revoke them per client.
+- `VisibilityGrants` resource that stores visibility as per-entity allow lists.
 
 ### Changed
 
@@ -18,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Collect changes from candidate entity-client pairs instead of checking every changed entity against every client: changed entities are checked against the clients that hold them, and per-client work (re-sends, visibility changes, unacknowledged mutations) is tracked per client.
 - Visit only the clients that hold an entity when collecting component removals.
 - Serialize component snapshots and diffs once per entity after planning and share them between clients.
+- Queue `ClientVisibility::set` writes and apply them at the start of `ServerSystems::Send`.
+- Store visibility in `VisibilityGrants` instead of per-client deny lists in `ClientVisibility`. Cleaning up a despawned entity now costs the number of its grants instead of the number of clients.
+
+### Deprecated
+
+- `ClientVisibility::get`, use `VisibilityGrants::hidden` instead. It always returns an empty mask.
 
 ## [0.45.8] - 2026-11-24
 

@@ -65,7 +65,7 @@ use replication_messages::{
 use replication_query::ReplicationQuery;
 use server_tick::ServerTick;
 use tick_changes::{TickChanges, TicksTracked};
-use visibility::{MayHaveDenyEntries, client_visibility::ClientVisibility};
+use visibility::{client_visibility::ClientVisibility, grants::VisibilityGrants};
 
 #[cfg(feature = "op_counters")]
 pub use ops::ReplicationOps;
@@ -147,7 +147,7 @@ impl Plugin for ServerPlugin {
         app.init_resource::<DespawnBuffer>()
             .init_resource::<ClientSlots>()
             .init_resource::<EntityHolders>()
-            .init_resource::<MayHaveDenyEntries>()
+            .init_resource::<VisibilityGrants>()
             .init_resource::<RemovalBuffer>()
             .init_resource::<SerializedData>()
             .init_resource::<ServerMessages>()
@@ -202,6 +202,7 @@ impl Plugin for ServerPlugin {
             .add_systems(
                 PostUpdate,
                 (
+                    visibility::apply_visibility_writes,
                     prepare_messages,
                     collect_despawns,
                     collect_removals,
@@ -221,7 +222,11 @@ impl Plugin for ServerPlugin {
         #[cfg(all(debug_assertions, any(test, feature = "op_counters")))]
         app.add_systems(
             PostUpdate,
-            entity_holders::check_entity_holders.after(ServerSystems::Send),
+            (
+                entity_holders::check_entity_holders,
+                visibility::grants::check_visibility_grants,
+            )
+                .after(ServerSystems::Send),
         );
 
         if let Some(tick_schedule) = self.tick_schedule {
@@ -450,7 +455,7 @@ fn cleanup_unreplicated(
     replicated: Query<&Replicated>,
     slots: Res<ClientSlots>,
     mut holders: ResMut<EntityHolders>,
-    mut may_have_deny_entries: ResMut<MayHaveDenyEntries>,
+    mut grants: ResMut<VisibilityGrants>,
     mut holders_buffer: Local<Vec<ClientIndex>>,
     mut clients: Query<&mut ClientTicks, Allow<Disabled>>,
 ) {
@@ -464,7 +469,7 @@ fn cleanup_unreplicated(
                 .expect("every holder should have `ClientTicks`");
             holders.release(&mut ticks, index, despawn.entity);
         }
-        may_have_deny_entries.remove(&despawn.entity);
+        grants.remove_entity(despawn.entity);
     }
 }
 
@@ -505,23 +510,13 @@ fn prepare_messages(
     change_tick: SystemChangeTick,
     mut related_entities: ResMut<RelatedEntities>,
     mut server_change_tick: ResMut<ServerChangeTick>,
-    mut may_have_deny_entries: ResMut<MayHaveDenyEntries>,
     clients: Query<(&mut Updates, &mut Mutations)>,
     mut client_pending: Query<&mut ClientPending, Allow<Disabled>>,
-    visibilities: Query<&mut ClientVisibility, Allow<Disabled>>,
     mut ops: OpsParam,
 ) {
     ops.begin_send_pass();
     **server_change_tick = change_tick.this_run();
     related_entities.rebuild_graphs();
-
-    // Collected before `collect_despawns`, so an entity hidden and despawned during the same
-    // tick is already marked. Includes disabled clients and clients without `ClientTicks`.
-    for mut visibility in visibilities {
-        if visibility.has_new_hidden() {
-            may_have_deny_entries.extend(visibility.drain_new_hidden());
-        }
-    }
 
     // Unheld dedup markers live only for one pass; entries are recorded again
     // as candidate pairs are evaluated.
@@ -541,8 +536,9 @@ fn collect_despawns(
     mut despawn_buffer: ResMut<DespawnBuffer>,
     slots: Res<ClientSlots>,
     mut holders: ResMut<EntityHolders>,
-    mut may_have_deny_entries: ResMut<MayHaveDenyEntries>,
+    mut grants: ResMut<VisibilityGrants>,
     mut holders_buffer: Local<Vec<ClientIndex>>,
+    mut despawned_entities: Local<Vec<Entity>>,
     mut clients: Query<(
         Entity,
         &mut Updates,
@@ -565,7 +561,9 @@ fn collect_despawns(
         }
     }
 
+    despawned_entities.clear();
     for entity in despawn_buffer.drain(..) {
+        despawned_entities.push(entity);
         // Highest index first, so each release removes the last holder.
         holders_buffer.extend(holders.get(entity).iter().rev());
         for index in holders_buffer.drain(..) {
@@ -573,7 +571,7 @@ fn collect_despawns(
                 client,
                 mut message,
                 mut ticks,
-                mut priority,
+                _priority,
                 visibility,
                 mut deferred,
                 disabled,
@@ -583,9 +581,11 @@ fn collect_despawns(
                 continue;
             };
             ops.record(ReplicationOp::PairEvaluation, 1);
-            let hidden_lifetime = visibility.as_ref().and_then(|visibility| {
+            let hidden_lifetime = visibility.as_ref().and_then(|_| {
                 ops.record(ReplicationOp::VisibilityLookup, 1);
-                visibility.get(entity).hidden_entity_lifetime(&registry)
+                grants
+                    .hidden(entity, client)
+                    .hidden_entity_lifetime(&registry)
             });
             ops.record(ReplicationOp::ClientTicksLookup, 1);
             if holders.release(&mut ticks, index, entity).is_some()
@@ -607,21 +607,24 @@ fn collect_despawns(
             if let Some(mut visibility) = visibility {
                 visibility.remove_despawned(entity);
             }
-            priority.remove(&entity);
         }
 
-        // Clients that never held the entity can still have hidden it, so this visits every
-        // client.
-        if may_have_deny_entries.remove(&entity) {
-            for (.., mut priority, visibility, _, _, _) in &mut clients {
-                let Some(mut visibility) = visibility else {
-                    continue;
-                };
-                ops.record(ReplicationOp::DenyEntryCleanup, 1);
-                visibility.remove_despawned(entity);
-                priority.remove(&entity);
+        let cleaned = grants.remove_entity(entity);
+        ops.record(ReplicationOp::GrantCleanup, cleaned);
+    }
+
+    if !despawned_entities.is_empty() {
+        for (.., mut priority, _, _, _, _) in &mut clients {
+            if priority.is_empty() {
+                continue;
+            }
+            for entity in &*despawned_entities {
+                if priority.contains_key(entity) {
+                    priority.remove(entity);
+                }
             }
         }
+        despawned_entities.clear();
     }
 
     for (client, mut message, mut ticks, mut priority, visibility, _, disabled, &index) in clients {
@@ -659,6 +662,7 @@ fn collect_removals(
     mut replicated_archetypes: ResMut<ReplicatedArchetypes>,
     slots: Res<ClientSlots>,
     holders: Res<EntityHolders>,
+    grants: Res<VisibilityGrants>,
     mut lost_buffer: Local<Vec<ComponentIndex>>,
     mut clients: Query<(
         Entity,
@@ -705,7 +709,7 @@ fn collect_removals(
             ops.record(ReplicationOp::VisibilityLookup, 1);
             let mask = visibility
                 .as_ref()
-                .map(|visibility| visibility.get(entity))
+                .map(|_| grants.hidden(entity, client))
                 .unwrap_or_default();
             ops.record(ReplicationOp::ClientTicksLookup, 1);
 
@@ -859,10 +863,11 @@ fn collect_changes(
         Res<AppTypeRegistry>,
         Res<FilterRegistry>,
     ),
-    (related_entities, rules, receive_markers): (
+    (related_entities, rules, receive_markers, grants): (
         Res<RelatedEntities>,
         Res<ReplicationRules>,
         Res<ReceiveMarkers>,
+        Res<VisibilityGrants>,
     ),
     (mut replicated_archetypes, mut removal_buffer, mut replication_storage, mut serialized): (
         ResMut<ReplicatedArchetypes>,
@@ -970,6 +975,7 @@ fn collect_changes(
         query: &query,
         registry: &registry,
         filter_registry: &filter_registry,
+        grants: &grants,
         related_entities: &related_entities,
         replicated_archetypes: &replicated_archetypes,
         tracked: &tracked,
@@ -1227,6 +1233,7 @@ struct CollectCtx<'w, 's, 'tw, 'ts, 'a> {
     query: &'a ReplicationQuery<'w, 's>,
     registry: &'a ReplicationRegistry,
     filter_registry: &'a FilterRegistry,
+    grants: &'a VisibilityGrants,
     related_entities: &'a RelatedEntities,
     replicated_archetypes: &'a ReplicatedArchetypes,
     tracked: &'a Query<'tw, 'ts, &'static mut TicksTracked, AllowDisabling>,
@@ -1293,9 +1300,8 @@ fn plan_pair_components(
     replicated_archetype: &ReplicatedArchetype,
     pass: &mut ClientPass,
 ) {
-    // `ClientVisibility::get` is the single point where the visibility mask is read.
     ctx.ops.record(ReplicationOp::VisibilityLookup, 1);
-    let mask = pass.visibility.get(entity);
+    let mask = ctx.grants.hidden(entity, pass.entity);
     let hidden_lifetime = mask.hidden_entity_lifetime(ctx.filter_registry);
     if hidden_lifetime == Some(ScopeLifetime::WhileVisible) {
         return;
@@ -1657,8 +1663,9 @@ fn reset(
     mut server_tick: ResMut<ServerTick>,
     mut changes: ResMut<TickChanges>,
     mut related_entities: ResMut<RelatedEntities>,
-    mut may_have_deny_entries: ResMut<MayHaveDenyEntries>,
+    mut grants: ResMut<VisibilityGrants>,
     clients: Query<Entity, With<ConnectedClient>>,
+    mut visibilities: Query<&mut ClientVisibility, Allow<Disabled>>,
     mut tracked: Query<&mut TicksTracked, AllowDisabling>,
     mut message_buffer: ResMut<MessageBuffer>,
 ) {
@@ -1667,7 +1674,10 @@ fn reset(
     *changes = TickChanges::default();
     message_buffer.clear();
     related_entities.clear();
-    may_have_deny_entries.clear();
+    grants.clear();
+    for mut visibility in &mut visibilities {
+        visibility.clear_queued();
+    }
     for mut entity_tracked in &mut tracked {
         entity_tracked.clear();
     }
@@ -1720,7 +1730,7 @@ struct ServerChangeTick(Tick);
 
 /// Buffer with all despawned entities.
 #[derive(Resource, Deref, DerefMut, Default)]
-struct DespawnBuffer(Vec<Entity>);
+pub(crate) struct DespawnBuffer(Vec<Entity>);
 
 /// Despawns and removals collected while a client has [`Disabled`] or lacks
 /// [`ClientVisibility`].
@@ -1814,8 +1824,8 @@ pub struct ReplicatePriority(pub f32);
 /// If the priority is not set, the entity's [`ReplicatePriority`] will be used (if present),
 /// otherwise it defaults to 1.0.
 ///
-/// When an entity despawns, its entry is removed only from the clients that held the entity
-/// or hid it through [`ClientVisibility`]; remove entries for other clients yourself.
+/// When an entity despawns, its entry is removed from every client by the send pass that
+/// processes the despawn.
 ///
 /// During replication, we multiply the difference between the last acknowledged tick
 /// and [`ServerTick`] by the priority. If the result is greater than or equal to 1.0,
