@@ -1,10 +1,10 @@
 use bevy::{
     ecs::{
-        archetype::ArchetypeEntity,
         change_detection::{ComponentTicks, Tick},
         component::{ComponentId, StorageType},
+        entity::EntityLocation,
         query::FilteredAccess,
-        storage::{Column, ComponentSparseSet, TableId},
+        storage::{Column, ComponentSparseSet, TableId, TableRow},
         system::{
             ReadOnlySystemParam, SystemAccess, SystemMeta, SystemParam, SystemParamValidationError,
         },
@@ -28,7 +28,7 @@ pub(crate) struct ReplicationQuery<'w, 's> {
 
 impl<'w> ReplicationQuery<'w, '_> {
     /// Returns [`ReplicatePriority`] for an entity if it has one.
-    pub(super) fn get_priority(&self, entity: &ArchetypeEntity, table_id: TableId) -> Option<f32> {
+    pub(super) fn get_priority(&self, location: EntityLocation) -> Option<f32> {
         let priority_id = self.state.priority_id;
         debug_assert!(self.state.component_access.access().has_read(priority_id));
 
@@ -40,10 +40,10 @@ impl<'w> ReplicationQuery<'w, '_> {
 
         // SAFETY: access to `ReplicatePriority` is registered in `component_access`.
         let storages = unsafe { self.world.storages() };
-        let table = storages.tables.get(table_id)?;
+        let table = storages.tables.get(location.table_id)?;
 
         // SAFETY: the component has table storage.
-        let ptr = unsafe { table.get_component(priority_id, entity.table_row())? };
+        let ptr = unsafe { table.get_component(priority_id, location.table_row)? };
 
         // SAFETY: `priority_id` is registered for `ReplicatePriority`.
         let priority = unsafe { ptr.deref::<ReplicatePriority>() };
@@ -87,48 +87,26 @@ pub(super) enum ComponentStorage<'w> {
 }
 
 impl<'w> ComponentStorage<'w> {
-    /// Returns whether this component changed for any of `entities` since `last_run`.
-    ///
-    /// # Safety
-    ///
-    /// All entities must belong to the archetype used to obtain this storage.
-    pub(super) unsafe fn any_changed(
-        self,
-        entities: &[ArchetypeEntity],
-        last_run: Tick,
-        this_run: Tick,
-    ) -> bool {
-        match self {
-            ComponentStorage::Table(column) => entities.iter().any(|entity| {
-                // SAFETY: entities belong to the archetype this column was resolved for.
-                let ticks = unsafe { column.get_ticks_unchecked(entity.table_row()) };
-                ticks.is_changed(last_run, this_run)
-            }),
-            ComponentStorage::SparseSet(sparse_set) => entities.iter().any(|entity| {
-                // SAFETY: entities belong to the archetype containing this component.
-                let ticks = unsafe { sparse_set.get_ticks(entity.id()).unwrap_unchecked() };
-                ticks.is_changed(last_run, this_run)
-            }),
-        }
-    }
-
     /// Extracts the component as [`Ptr`] with its ticks.
     ///
     /// # Safety
     ///
     /// The entity must belong to the archetype used to obtain this storage.
-    pub(super) unsafe fn get(self, entity: &ArchetypeEntity) -> (Ptr<'w>, ComponentTicks) {
+    pub(super) unsafe fn get(
+        self,
+        entity: Entity,
+        table_row: TableRow,
+    ) -> (Ptr<'w>, ComponentTicks) {
         match self {
             ComponentStorage::Table(column) => unsafe {
-                let row = entity.table_row();
                 (
-                    column.get_data_unchecked(row),
-                    column.get_ticks_unchecked(row),
+                    column.get_data_unchecked(table_row),
+                    column.get_ticks_unchecked(table_row),
                 )
             },
             ComponentStorage::SparseSet(sparse_set) => unsafe {
-                let component = sparse_set.get(entity.id()).unwrap_unchecked();
-                let ticks = sparse_set.get_ticks(entity.id()).unwrap_unchecked();
+                let component = sparse_set.get(entity).unwrap_unchecked();
+                let ticks = sparse_set.get_ticks(entity).unwrap_unchecked();
                 (component, ticks)
             },
         }

@@ -2,6 +2,7 @@ use bevy::{prelude::*, state::app::StatesPlugin};
 use bevy_replicon::{
     client::confirm_history::ConfirmHistory,
     prelude::*,
+    server::visibility::client_visibility::ClientVisibility,
     shared::server_entity_map::ServerEntityMap,
     test_app::{ServerTestAppExt, TestClientEntity},
 };
@@ -642,6 +643,86 @@ fn visibility_gain_with_signature() {
     client_app.update();
 
     assert!(client_app.world().get::<A>(client_entity).is_some());
+}
+
+#[test]
+fn readmission_resends_live_entities() {
+    let mut server_app = App::new();
+    let mut client_app = App::new();
+    for app in [&mut server_app, &mut client_app] {
+        app.add_plugins((
+            MinimalPlugins,
+            StatesPlugin,
+            RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+        ))
+        .replicate::<A>()
+        .finish();
+    }
+
+    server_app.connect_client(&mut client_app);
+
+    let plain = server_app.world_mut().spawn((Replicated, A)).id();
+    let signed = server_app
+        .world_mut()
+        .spawn((Replicated, A, Signature::from(42)))
+        .id();
+    let initial_client_signed = client_app.world_mut().spawn(Signature::from(42)).id();
+
+    server_app.update();
+    server_app.exchange_with_client(&mut client_app);
+    client_app.update();
+    server_app.exchange_with_client(&mut client_app);
+
+    let mut replicated = client_app.world_mut().query::<(&Remote, &A)>();
+    assert_eq!(replicated.iter(client_app.world()).len(), 2);
+    {
+        let entity_map = client_app.world().resource::<ServerEntityMap>();
+        assert!(entity_map.to_client().contains_key(&plain));
+        assert_eq!(
+            entity_map.to_client().get(&signed),
+            Some(&initial_client_signed)
+        );
+    }
+
+    // Leave the send pass and clear all remote entities on the client while away.
+    let client = **client_app.world().resource::<TestClientEntity>();
+    server_app
+        .world_mut()
+        .entity_mut(client)
+        .remove::<ClientVisibility>();
+    let remote_entities: Vec<_> = client_app
+        .world_mut()
+        .query_filtered::<Entity, With<Remote>>()
+        .iter(client_app.world())
+        .collect();
+    for entity in remote_entities {
+        client_app.world_mut().despawn(entity);
+    }
+    let fresh_client_signed = client_app.world_mut().spawn(Signature::from(42)).id();
+
+    server_app.update();
+    server_app.exchange_with_client(&mut client_app);
+    client_app.update();
+    assert_eq!(replicated.iter(client_app.world()).len(), 0);
+
+    // Re-insert `ClientVisibility` without mutating either server entity: readmission
+    // releases holdings and re-sends all live replicated entities, including `Signature` mappings.
+    server_app
+        .world_mut()
+        .entity_mut(client)
+        .insert(ClientVisibility::default());
+    server_app.update();
+    server_app.exchange_with_client(&mut client_app);
+    client_app.update();
+
+    assert_eq!(replicated.iter(client_app.world()).len(), 2);
+    let entity_map = client_app.world().resource::<ServerEntityMap>();
+    assert!(entity_map.to_client().contains_key(&plain));
+    assert_eq!(
+        entity_map.to_client().get(&signed),
+        Some(&fresh_client_signed)
+    );
+    assert!(client_app.world().get::<A>(fresh_client_signed).is_some());
 }
 
 #[derive(Component, Deserialize, Serialize)]

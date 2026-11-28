@@ -1,10 +1,6 @@
 use core::time::Duration;
 
-use bevy::{
-    ecs::{change_detection::Tick, entity::hash_map::EntityHashMap},
-    platform::collections::HashMap,
-    prelude::*,
-};
+use bevy::{ecs::entity::hash_map::EntityHashMap, platform::collections::HashMap, prelude::*};
 use log::{debug, trace};
 use smallvec::SmallVec;
 
@@ -69,11 +65,6 @@ impl ClientTicks {
         self.entities.keys().copied()
     }
 
-    /// Returns the mutable ticks of all entities the client holds.
-    pub(crate) fn entity_ticks_iter_mut(&mut self) -> impl Iterator<Item = &mut EntityTicks> {
-        self.entities.values_mut()
-    }
-
     /// Starts holding an entity.
     ///
     /// Only called by `EntityHolders::hold`, which records the holder in the reverse index.
@@ -122,7 +113,6 @@ impl ClientTicks {
             // if we detect any insertion on the entity in `collect_changes`.
             if entity_ticks.server_tick.is_older(mutate_info.server_tick) {
                 entity_ticks.server_tick = mutate_info.server_tick;
-                entity_ticks.system_tick = mutate_info.system_tick;
                 entity_ticks.components |= &info.components;
 
                 for (component, cursor) in info.diff_cursors {
@@ -156,8 +146,11 @@ pub(crate) struct EntityTicks {
     /// older than this update tick are assumed to have been acknowledged by the client.
     pub(crate) server_tick: RepliconTick,
 
-    /// The corresponding tick for change detection.
-    pub(crate) system_tick: Tick,
+    /// The server tick at which this pair was last evaluated by the send pass.
+    ///
+    /// Used to deduplicate `(entity, client)` pairs that are enumerated by more than one
+    /// candidate source during the same pass.
+    pub(crate) visited: RepliconTick,
 
     /// The list of components that were replicated on this tick.
     pub(crate) components: ComponentMask,
@@ -182,14 +175,10 @@ pub(crate) struct EntityTicks {
 }
 
 impl EntityTicks {
-    pub(crate) fn new(
-        server_tick: RepliconTick,
-        system_tick: Tick,
-        components: ComponentMask,
-    ) -> Self {
+    pub(crate) fn new(server_tick: RepliconTick, components: ComponentMask) -> Self {
         Self {
             server_tick,
-            system_tick,
+            visited: server_tick,
             components,
             has_removals: false,
             diff_cursors: Default::default(),
@@ -235,7 +224,6 @@ impl EntityTicks {
 /// Information about a mutation message.
 pub(crate) struct MutateInfo {
     pub(crate) server_tick: RepliconTick,
-    pub(crate) system_tick: Tick,
     pub(crate) timestamp: Duration,
     pub(crate) entities: Vec<MutatedEntityInfo>,
 }

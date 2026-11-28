@@ -1,12 +1,12 @@
 //! Deterministic operation counts of the server send pass (`op_counters` feature).
 //!
-//! These tests pin the current cost shape of replication collection. Despawn cleanup visits only the clients holding the
-//! entity and signature mappings are written when an entity is first sent to a client, so
-//! neither costs pairs for entities a client doesn't hold. The other collection loops still
-//! visit every connected client for every replicated entity they look at, so their
-//! `(entity, client)` pair evaluations grow with `entities * clients` even when each client
-//! sees only a fixed window of entities. A change that reduces these numbers
-//! updates the expected values along with it.
+//! These tests pin the cost shape of change-driven collection. The pass enumerates
+//! candidate `(entity, client)` pairs from per-client sources:
+//! re-sends ([`ClientPending::resend_all`]), visibility changes, unacknowledged mutations
+//! ([`ClientPending::entities`]); and per-entity sources (`changed` / `structural` / `new`
+//! against `EntityHolders`) instead of testing every entity against every client. A pair
+//! re-enumerated by a second source is deduplicated inside `collect_pair`, which still
+//! counts as a pair evaluation plus one ticks lookup but no visibility lookup.
 
 use bevy::{ecs::entity_disabling::Disabled, prelude::*, state::app::StatesPlugin};
 use bevy_replicon::{
@@ -16,6 +16,7 @@ use bevy_replicon::{
         visibility::{client_visibility::ClientVisibility, registry::FilterRegistry},
     },
     shared::replication::registry::ReplicationRegistry,
+    test_app::ServerTestAppExt,
 };
 use serde::{Deserialize, Serialize};
 use test_log::test;
@@ -24,17 +25,17 @@ use test_log::test;
 const VISIBLE: usize = 40;
 
 #[test]
-fn all_visible_spawn() {
+fn spawn_evaluates_every_pair_once() {
     // n = 16 < VISIBLE, so every client sees every entity and every entity is new for it.
     let mut scenario = Scenario::new(16);
     let ops = scenario.send_pass();
 
-    // Per entity: the change pre-check stops at the first client (1 pair), then the
-    // insertion pre-scan, the component loop and the tick loop each visit all 16 clients.
+    // Each of the 16 clients re-sends all 16 entities (`16 * 16` evaluated pairs). The
+    // `new` source then enumerates the same pairs again and each is deduplicated.
     assert_eq!(ops.scanned_entities, 16);
-    assert_eq!(ops.pair_evaluations, 16 * (1 + 3 * 16));
-    assert_eq!(ops.visibility_lookups, 16 * (1 + 2 * 16));
-    assert_eq!(ops.client_ticks_lookups, 16 * (1 + 3 * 16));
+    assert_eq!(ops.pair_evaluations, 2 * 16 * 16);
+    assert_eq!(ops.visibility_lookups, 16 * 16);
+    assert_eq!(ops.client_ticks_lookups, 2 * 16 * 16);
     // One snapshot per entity, shared by all clients through the cache.
     assert_eq!(ops.snapshot_serializations, 16);
     assert_eq!(ops.diff_serializations, 0);
@@ -42,58 +43,56 @@ fn all_visible_spawn() {
 }
 
 #[test]
-fn all_visible_changes() {
+fn changes_reach_only_holders() {
     let mut scenario = Scenario::new(16);
     scenario.send_pass();
     scenario.change(25);
     let ops = scenario.send_pass();
 
-    // The change pre-check alone visits every client for each of the 12 unchanged
-    // entities: pair evaluations are N^2 even for entities nobody needs.
-    let unchanged = 12 * 16;
-    // Each of the 4 changed entities costs like a spawn.
-    let changed = 4 * (1 + 3 * 16);
+    // All 16 entities are scanned, but only the 4 changed ones produce pairs: each is
+    // evaluated once per holder, `4 * 16` evaluations in total.
     assert_eq!(ops.scanned_entities, 16);
-    assert_eq!(ops.pair_evaluations, unchanged + changed);
-    assert_eq!(ops.visibility_lookups, 12 * 16 + 4 * (1 + 2 * 16));
-    assert_eq!(ops.client_ticks_lookups, unchanged + changed);
+    assert_eq!(ops.pair_evaluations, 4 * 16);
+    assert_eq!(ops.visibility_lookups, 4 * 16);
+    assert_eq!(ops.client_ticks_lookups, 4 * 16);
     assert_eq!(ops.snapshot_serializations, 4);
     assert_eq!(ops.diff_serializations, 0);
 }
 
 #[test]
-fn windowed_changes_stay_quadratic() {
-    // Each of the 64 clients sees 40 entities, yet every loop still visits all 64 clients.
-    let mut scenario = Scenario::new(64);
-    scenario.send_pass();
-    scenario.change(25);
-    let ops = scenario.send_pass();
+fn windowed_changes_stay_linear() {
+    let counts: Vec<_> = [32, 64, 128]
+        .into_iter()
+        .map(|n| {
+            let mut scenario = FixedWindowScenario::new(n);
+            scenario.change_ten_percent();
+            let ops = scenario.send_pass();
+            assert_eq!(ops.scanned_entities, n as u64);
+            assert!(ops.pair_evaluations > 0);
+            ops.pair_evaluations
+        })
+        .collect();
 
-    // 48 unchanged entities: the pre-check visits all 64 clients and reads the ticks of
-    // the 40 that see the entity.
-    // 16 changed entities: 1 pre-check pair, then 3 loops over all 64 clients; ticks are
-    // read for all 64 in the insertion pre-scan and for the 40 seeing clients in the
-    // component and tick loops.
-    assert_eq!(ops.scanned_entities, 64);
-    assert_eq!(ops.pair_evaluations, 48 * 64 + 16 * (1 + 3 * 64));
-    assert_eq!(ops.visibility_lookups, 48 * 64 + 16 * (1 + 2 * 64));
-    assert_eq!(
-        ops.client_ticks_lookups,
-        48 * VISIBLE as u64 + 16 * (1 + 64 + 2 * VISIBLE as u64)
-    );
-    assert_eq!(ops.snapshot_serializations, 16);
-    assert_eq!(ops.diff_serializations, 0);
+    for pair in counts.windows(2) {
+        let ratio = pair[1] as f64 / pair[0] as f64;
+        assert!(
+            ratio <= 2.2,
+            "expected linear scaling across N = 32/64/128, got counts {counts:?} (ratio {ratio:.2})"
+        );
+    }
 }
 
 #[test]
-fn unchanged_pass_skips_archetypes() {
+fn idle_pass_scans_without_pairs() {
     let mut scenario = Scenario::new(64);
     scenario.send_pass();
     let ops = scenario.send_pass();
 
-    // The archetype change check skips the whole archetype before any entity is scanned.
-    assert_eq!(ops.scanned_entities, 0);
+    // The scan still checks every replicated entity, but nothing produces pairs.
+    assert_eq!(ops.scanned_entities, 64);
     assert_eq!(ops.pair_evaluations, 0);
+    assert_eq!(ops.visibility_lookups, 0);
+    assert_eq!(ops.client_ticks_lookups, 0);
 }
 
 #[test]
@@ -154,20 +153,20 @@ fn signature_mappings() {
         .spawn((Replicated, Signature::from(0).for_client(client0)));
     app.world_mut().spawn((Replicated, Signature::from(1)));
 
-    // First pass: `collect_changes` replicates both empty entities to all 3 clients
-    // (`1 + 3 + 3` each) and writes the mappings while sending them, without extra pairs.
+    // First pass: each of the 3 clients re-sends both entities, and the `new` source
+    // enumerates them again for deduplication (`2 * 3` evaluated, `2 * 3` deduplicated).
+    // Mappings are written while sending, without extra pairs.
     app.update();
     let ops = *app.world().resource::<ReplicationOps>();
     assert_eq!(ops.scanned_entities, 2);
-    assert_eq!(ops.pair_evaluations, 2 * (1 + 3 + 3));
-    assert_eq!(ops.visibility_lookups, 2 * (1 + 3));
-    assert_eq!(ops.client_ticks_lookups, 2 * (1 + 3 + 3));
+    assert_eq!(ops.pair_evaluations, 2 * (3 + 3));
+    assert_eq!(ops.visibility_lookups, 2 * 3);
+    assert_eq!(ops.client_ticks_lookups, 2 * (3 + 3));
 
-    // Unchanged pass: `collect_changes` skips the archetype, and nothing else visits the
-    // `Signature` entities.
+    // Unchanged pass: the entities are scanned but produce no pairs.
     app.update();
     let ops = *app.world().resource::<ReplicationOps>();
-    assert_eq!(ops.scanned_entities, 0);
+    assert_eq!(ops.scanned_entities, 2);
     assert_eq!(ops.pair_evaluations, 0);
     assert_eq!(ops.visibility_lookups, 0);
     assert_eq!(ops.client_ticks_lookups, 0);
@@ -213,13 +212,12 @@ fn despawn_and_component_removal() {
     app.update();
 
     let ops = *app.world().resource::<ReplicationOps>();
-    // `collect_despawns` (despawn_buffer) and `collect_removals` (removal_buffer) each visit all
-    // 3 clients (`3 + 3`). `component_removed` enters the new `(Replicated)` archetype
-    // (`has_pending_replication = true`), so `collect_changes` scans it once (`1 + 3 + 3` pairs).
+    // `collect_despawns` and `collect_removals` each visit the 3 holders (`3 + 3`), and
+    // `component_removed` lands in `structural` and is evaluated once per holder (`+ 3`).
     assert_eq!(ops.scanned_entities, 1);
-    assert_eq!(ops.pair_evaluations, 3 + 3 + (1 + 3 + 3));
-    assert_eq!(ops.visibility_lookups, 3 + 3 + (1 + 3));
-    assert_eq!(ops.client_ticks_lookups, 3 + 3 + (1 + 3 + 3));
+    assert_eq!(ops.pair_evaluations, 3 + 3 + 3);
+    assert_eq!(ops.visibility_lookups, 3 + 3 + 3);
+    assert_eq!(ops.client_ticks_lookups, 3 + 3 + 3);
     // Nobody hid `despawned`, so the deny entry cleanup over all clients doesn't run.
     assert_eq!(ops.deny_entry_cleanups, 0);
 }
@@ -355,13 +353,13 @@ fn visibility_lost_despawn_and_removal() {
     }
     app.update();
     let ops = *app.world().resource::<ReplicationOps>();
-    // `collect_despawns` (`iter_lost`) checks both lost entries and looks up ticks for `e_entity`.
-    // `collect_removals` (`drain_lost`) checks both lost entries and looks up ticks for `e_comp`.
-    // `collect_changes` re-scans the dirty archetype: `e_entity` stops in `needs_replication`,
-    // while `e_comp` enters the three per-client loops because its mask only hides a component.
+    // `collect_despawns` (`iter_lost`) evaluates both lost entries and looks up ticks for
+    // `e_entity` only. `collect_removals` (`drain_lost`) evaluates both and looks up ticks
+    // for `e_comp` only. `collect_changes` evaluates both from `visibility.changed`:
+    // `e_entity` exits at the entity-level mask, `e_comp` merges its pending removal.
     assert_eq!(ops.scanned_entities, 2);
-    assert_eq!(ops.pair_evaluations, 2 + 2 + 1 + (1 + 3));
-    assert_eq!(ops.visibility_lookups, 1 + 4);
+    assert_eq!(ops.pair_evaluations, 2 + 2 + 2);
+    assert_eq!(ops.visibility_lookups, 2);
     assert_eq!(ops.client_ticks_lookups, 1 + 1 + 2);
 }
 
@@ -384,15 +382,460 @@ fn deferred_removal() {
     assert_eq!(ops.visibility_lookups, 1);
     assert_eq!(ops.client_ticks_lookups, 1);
 
-    // Re-enabling the client drains `deferred.removals` (`1` pair, `1` ticks lookup) and
-    // triggers `collect_changes` on the newly created `(Replicated)` archetype (`1 + 1 + 1` pairs).
+    // Re-enabling drains `deferred.removals` (`1` pair, `1` ticks lookup) and marks the
+    // client for re-send, which re-sends the entity (`1` more evaluated pair).
     app.world_mut().entity_mut(client).remove::<Disabled>();
     app.update();
     let ops = *app.world().resource::<ReplicationOps>();
     assert_eq!(ops.scanned_entities, 1);
-    assert_eq!(ops.pair_evaluations, 1 + 3);
+    assert_eq!(ops.pair_evaluations, 1 + 1);
+    assert_eq!(ops.visibility_lookups, 1);
+    assert_eq!(ops.client_ticks_lookups, 1 + 1);
+}
+
+#[test]
+fn unacked_mutation_stays_pending() {
+    let mut app = server_app();
+    app.world_mut().spawn(ConnectedClient { max_size: 1200 });
+    let entity = app.world_mut().spawn((Replicated, Value(0))).id();
+    app.update();
+
+    app.world_mut().get_mut::<Value>(entity).unwrap().0 = 1;
+    app.update();
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 1);
+
+    // The mutation was never acknowledged or merged into an update message, so the pair
+    // stays in `ClientPending::entities` and is re-evaluated on every pass.
+    for _ in 0..2 {
+        app.update();
+        let ops = *app.world().resource::<ReplicationOps>();
+        assert_eq!(ops.pair_evaluations, 1);
+        assert_eq!(ops.visibility_lookups, 1);
+        assert_eq!(ops.client_ticks_lookups, 1);
+    }
+}
+
+#[test]
+fn ack_drops_pending_pair() {
+    let mut server_app = App::new();
+    let mut client_app = App::new();
+    for app in [&mut server_app, &mut client_app] {
+        app.add_plugins((
+            MinimalPlugins,
+            StatesPlugin,
+            RepliconPlugins.set(ServerPlugin {
+                track_mutate_messages: true,
+                ..ServerPlugin::new(PostUpdate)
+            }),
+        ))
+        .replicate::<Value>()
+        .finish();
+    }
+    server_app.connect_client(&mut client_app);
+    let entity = server_app.world_mut().spawn((Replicated, Value(0))).id();
+    server_app.update();
+    server_app.exchange_with_client(&mut client_app);
+    client_app.update();
+    server_app.exchange_with_client(&mut client_app);
+
+    server_app.world_mut().get_mut::<Value>(entity).unwrap().0 = 1;
+    server_app.update();
+    server_app.exchange_with_client(&mut client_app);
+    client_app.update();
+    server_app.exchange_with_client(&mut client_app);
+
+    // The ack only advances `entity_ticks.server_tick`; the pending pair is still
+    // evaluated once and dropped when nothing needs to be sent.
+    server_app.update();
+    let ops = *server_app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 1);
+
+    server_app.update();
+    let ops = *server_app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 0);
+}
+
+#[test]
+fn update_merge_drops_pending_pair() {
+    let mut app = server_app();
+    app.world_mut().spawn(ConnectedClient { max_size: 1200 });
+    let entity = app.world_mut().spawn((Replicated, Value(0))).id();
+    app.update();
+
+    app.world_mut().get_mut::<Value>(entity).unwrap().0 = 1;
+    app.update();
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 1);
+
+    // An insertion merges the unacked mutation into the reliable update message and
+    // advances the entity's tick, so the pending pair is evaluated once and dropped.
+    app.world_mut()
+        .entity_mut(entity)
+        .insert(Points(Vec::new()));
+    app.update();
+    let ops = *app.world().resource::<ReplicationOps>();
+    // `pending` evaluates the pair, `changed`/`structural` enumerate it again for dedup.
+    assert_eq!(ops.pair_evaluations, 2);
+    assert_eq!(ops.visibility_lookups, 1);
+
+    app.update();
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 0);
+}
+
+#[test]
+fn visibility_toggle_keeps_pending_pair() {
+    let mut app = server_app();
+    let bit = app
+        .world_mut()
+        .resource_scope(|world, mut filter_registry: Mut<FilterRegistry>| {
+            world.resource_scope(|world, mut registry: Mut<ReplicationRegistry>| {
+                filter_registry.register_scope::<Entity>(
+                    world,
+                    &mut registry,
+                    ScopeLifetime::WhileVisible,
+                )
+            })
+        });
+    let entity = app.world_mut().spawn((Replicated, Value(0))).id();
+    let client = app
+        .world_mut()
+        .spawn(ConnectedClient { max_size: 1200 })
+        .id();
+    app.update();
+
+    app.world_mut().get_mut::<Value>(entity).unwrap().0 = 1;
+    app.update();
+    assert_eq!(app.world().resource::<ReplicationOps>().pair_evaluations, 1);
+
+    // Hiding and re-showing in the same tick clears `lost` and leaves `changed` set.
+    // `visibility.changed` evaluates the pair and re-pushes it to `pending.entities`,
+    // while the previous pass's pending entry is deduplicated without dropping the new one.
+    {
+        let mut vis = app.world_mut().get_mut::<ClientVisibility>(client).unwrap();
+        vis.set(entity, bit, false);
+        vis.set(entity, bit, true);
+    }
+    app.update();
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 2);
+    assert_eq!(ops.visibility_lookups, 1);
+    assert_eq!(ops.client_ticks_lookups, 2);
+
+    // Still unacknowledged, so the pair remains pending for the next pass.
+    app.update();
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 1);
+    assert_eq!(ops.visibility_lookups, 1);
+    assert_eq!(ops.client_ticks_lookups, 1);
+}
+
+#[test]
+fn visibility_loss_drops_pending_pair() {
+    let mut app = server_app();
+    let bit = app
+        .world_mut()
+        .resource_scope(|world, mut filter_registry: Mut<FilterRegistry>| {
+            world.resource_scope(|world, mut registry: Mut<ReplicationRegistry>| {
+                filter_registry.register_scope::<Entity>(
+                    world,
+                    &mut registry,
+                    ScopeLifetime::WhileVisible,
+                )
+            })
+        });
+    let entity = app.world_mut().spawn((Replicated, Value(0))).id();
+    let client = app
+        .world_mut()
+        .spawn(ConnectedClient { max_size: 1200 })
+        .id();
+    app.update();
+
+    app.world_mut().get_mut::<Value>(entity).unwrap().0 = 1;
+    app.update();
+    assert_eq!(app.world().resource::<ReplicationOps>().pair_evaluations, 1);
+
+    // Losing `WhileVisible` releases the holding during despawn collection; the pending
+    // entry is lazily dropped the next time it's visited.
+    app.world_mut()
+        .get_mut::<ClientVisibility>(client)
+        .unwrap()
+        .set(entity, bit, false);
+    app.update();
+
+    app.update();
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 0);
+}
+
+#[test]
+fn despawn_drops_pending_pair() {
+    let mut app = server_app();
+    app.world_mut().spawn(ConnectedClient { max_size: 1200 });
+    let entity = app.world_mut().spawn((Replicated, Value(0))).id();
+    app.update();
+
+    app.world_mut().get_mut::<Value>(entity).unwrap().0 = 1;
+    app.update();
+    assert_eq!(app.world().resource::<ReplicationOps>().pair_evaluations, 1);
+
+    // The despawn releases the holder; the pending entry is lazily dropped because the
+    // entity no longer resolves.
+    app.world_mut().despawn(entity);
+    app.update();
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 1);
+
+    app.update();
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 0);
+}
+
+#[test]
+fn resend_pair_is_not_reevaluated() {
+    let mut app = server_app();
+    let client = app
+        .world_mut()
+        .spawn(ConnectedClient { max_size: 1200 })
+        .id();
+    let entity = app.world_mut().spawn((Replicated, Value(0))).id();
+    app.update();
+
+    app.world_mut().entity_mut(client).insert(Disabled);
+    app.update();
+
+    // Re-enable and change the entity on the same tick: the resend evaluates the pair
+    // once, and the `changed` source's enumeration is deduplicated (one more pair
+    // evaluation and ticks lookup, no visibility lookup).
+    app.world_mut().entity_mut(client).remove::<Disabled>();
+    app.world_mut().get_mut::<Value>(entity).unwrap().0 = 1;
+    app.update();
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.scanned_entities, 1);
+    assert_eq!(ops.pair_evaluations, 2);
+    assert_eq!(ops.visibility_lookups, 1);
+    assert_eq!(ops.client_ticks_lookups, 2);
+}
+
+#[test]
+fn new_client_scans_all_entities() {
+    let mut app = server_app();
+    app.world_mut().spawn(ConnectedClient { max_size: 1200 });
+    for _ in 0..2 {
+        app.world_mut().spawn((Replicated, Value(0)));
+    }
+    app.update();
+
+    // The new client re-sends every replicated entity; the existing client has no
+    // candidate sources and is not evaluated.
+    app.world_mut().spawn(ConnectedClient { max_size: 1200 });
+    app.update();
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 2);
     assert_eq!(ops.visibility_lookups, 2);
-    assert_eq!(ops.client_ticks_lookups, 1 + 3);
+    assert_eq!(ops.client_ticks_lookups, 2);
+}
+
+#[test]
+fn idle_acked_tick_evaluates_zero_pairs() {
+    let (mut server, mut clients) = connect_clients(4);
+    let entities: Vec<_> = (0..4)
+        .map(|_| server.world_mut().spawn((Replicated, Value(0))).id())
+        .collect();
+    server.update();
+    exchange_all(&mut server, &mut clients);
+
+    for &entity in &entities {
+        server.world_mut().get_mut::<Value>(entity).unwrap().0 = 1;
+    }
+    server.update();
+    assert_eq!(
+        server.world().resource::<ReplicationOps>().pair_evaluations,
+        16
+    );
+    exchange_all(&mut server, &mut clients);
+
+    // Acks arrive on this tick; each pending pair is evaluated once and dropped.
+    server.update();
+    assert_eq!(
+        server.world().resource::<ReplicationOps>().pair_evaluations,
+        16
+    );
+    exchange_all(&mut server, &mut clients);
+
+    // Once all clients have acked and nothing changed, the pass evaluates zero pairs.
+    server.update();
+    let ops = *server.world().resource::<ReplicationOps>();
+    assert_eq!(ops.scanned_entities, 4);
+    assert_eq!(ops.pair_evaluations, 0);
+    assert_eq!(ops.visibility_lookups, 0);
+    assert_eq!(ops.client_ticks_lookups, 0);
+    assert_eq!(ops.snapshot_serializations, 0);
+}
+
+#[test]
+fn unacked_client_does_not_affect_other_clients() {
+    let (mut server, mut clients) = connect_clients(4);
+    let entities: Vec<_> = (0..4)
+        .map(|_| server.world_mut().spawn((Replicated, Value(0))).id())
+        .collect();
+    server.update();
+    exchange_all(&mut server, &mut clients);
+
+    for &entity in &entities[..2] {
+        server.world_mut().get_mut::<Value>(entity).unwrap().0 = 1;
+    }
+    server.update();
+    assert_eq!(
+        server.world().resource::<ReplicationOps>().pair_evaluations,
+        8
+    );
+
+    // Client 0 stops exchanging messages (and thus stops acking).
+    exchange_all(&mut server, &mut clients[1..]);
+
+    // Acking clients clear their pending entries; client 0 keeps its 2 unacked pairs.
+    server.update();
+    assert_eq!(
+        server.world().resource::<ReplicationOps>().pair_evaluations,
+        8
+    );
+    exchange_all(&mut server, &mut clients[1..]);
+
+    // Idle tick: only client 0's 2 unacked pairs are evaluated; the other 3 clients do 0 work.
+    server.update();
+    let ops = *server.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 2);
+    assert_eq!(ops.visibility_lookups, 2);
+    assert_eq!(ops.client_ticks_lookups, 2);
+
+    // Mutate a third entity while client 0 is still unacked: the 3 acking clients evaluate
+    // only the newly changed entity (`1` each), while client 0 evaluates its 2 pending + 1 changed.
+    server.world_mut().get_mut::<Value>(entities[2]).unwrap().0 = 1;
+    server.update();
+    assert_eq!(
+        server.world().resource::<ReplicationOps>().pair_evaluations,
+        2 + 4
+    );
+    exchange_all(&mut server, &mut clients[1..]);
+
+    server.update();
+    assert_eq!(
+        server.world().resource::<ReplicationOps>().pair_evaluations,
+        3 + 3
+    );
+    exchange_all(&mut server, &mut clients[1..]);
+
+    server.update();
+    assert_eq!(
+        server.world().resource::<ReplicationOps>().pair_evaluations,
+        3
+    );
+
+    // Once client 0 resumes and acks, all pending work drains to zero.
+    exchange_all(&mut server, &mut clients);
+    server.update();
+    assert_eq!(
+        server.world().resource::<ReplicationOps>().pair_evaluations,
+        3
+    );
+
+    server.update();
+    assert_eq!(
+        server.world().resource::<ReplicationOps>().pair_evaluations,
+        0
+    );
+}
+
+const FIXED_WINDOW_VISIBLE: usize = 8;
+
+/// `n` clients and `n` replicated entities; each client sees a fixed `k = 8` entities.
+struct FixedWindowScenario {
+    app: App,
+    entities: Vec<Entity>,
+}
+
+impl FixedWindowScenario {
+    fn new(n: usize) -> Self {
+        let mut app = server_app();
+        let bit =
+            app.world_mut()
+                .resource_scope(|world, mut filter_registry: Mut<FilterRegistry>| {
+                    world.resource_scope(|world, mut registry: Mut<ReplicationRegistry>| {
+                        filter_registry.register_scope::<Entity>(
+                            world,
+                            &mut registry,
+                            ScopeLifetime::WhileVisible,
+                        )
+                    })
+                });
+
+        let entities: Vec<_> = (0..n)
+            .map(|_| app.world_mut().spawn((Replicated, Value(0))).id())
+            .collect();
+        for client_index in 0..n {
+            let mut visibility = ClientVisibility::default();
+            for (entity_index, &entity) in entities.iter().enumerate() {
+                let visible = (entity_index + n - client_index) % n < FIXED_WINDOW_VISIBLE;
+                visibility.set(entity, bit, visible);
+            }
+            app.world_mut()
+                .spawn((ConnectedClient { max_size: 1200 }, visibility));
+        }
+
+        app.update();
+        Self { app, entities }
+    }
+
+    fn change_ten_percent(&mut self) {
+        let count = self.entities.len() / 10;
+        for &entity in &self.entities[..count] {
+            self.app.world_mut().get_mut::<Value>(entity).unwrap().0 += 1;
+        }
+    }
+
+    fn send_pass(&mut self) -> ReplicationOps {
+        self.app.update();
+        *self.app.world().resource::<ReplicationOps>()
+    }
+}
+
+fn connect_clients(count: usize) -> (App, Vec<App>) {
+    let mut server = App::new();
+    server
+        .add_plugins((
+            MinimalPlugins,
+            StatesPlugin,
+            RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+        ))
+        .replicate::<Value>()
+        .finish();
+
+    let mut clients = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut client = App::new();
+        client
+            .add_plugins((
+                MinimalPlugins,
+                StatesPlugin,
+                RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+            ))
+            .replicate::<Value>()
+            .finish();
+        server.connect_client(&mut client);
+        clients.push(client);
+    }
+
+    (server, clients)
+}
+
+fn exchange_all(server: &mut App, clients: &mut [App]) {
+    for client in clients {
+        server.exchange_with_client(client);
+        client.update();
+        server.exchange_with_client(client);
+    }
 }
 
 /// `n` clients and `n` replicated entities; client `c` sees entities `c..c + VISIBLE` (wrapping).

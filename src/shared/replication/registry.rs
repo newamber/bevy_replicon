@@ -196,7 +196,7 @@ impl Default for ReplicationRegistry {
 pub struct FnsId(usize);
 
 /// Index of a component inside [`ReplicationRegistry`].
-#[derive(Debug, Serialize, Deserialize, Eq, Hash, PartialEq, Clone, Copy)]
+#[derive(Debug, Serialize, Deserialize, Eq, Hash, PartialEq, PartialOrd, Ord, Clone, Copy)]
 pub(crate) struct ComponentIndex(usize);
 
 /// Signature of the entity despawn function in [`ReplicationRegistry::despawn`].

@@ -1,11 +1,13 @@
 use core::ops::Range;
 
-use bevy::{prelude::*, ptr::Ptr};
+use bevy::{ecs::entity::EntityHashMap, platform::collections::HashMap, prelude::*, ptr::Ptr};
 
 use crate::{
     postcard_utils,
     prelude::*,
-    shared::replication::registry::{FnsId, ctx::SerializeCtx, serde_fns::SerdeFns},
+    shared::replication::registry::{
+        ComponentIndex, FnsId, ctx::SerializeCtx, serde_fns::SerdeFns,
+    },
 };
 
 /// Single continuous buffer that stores serialized data for messages.
@@ -14,83 +16,95 @@ use crate::{
 /// copied into each message. This allows multiple messages to point to the same
 /// serialized data.
 ///
+/// Values that several messages may share are memoized per send pass in the
+/// `cached_*` maps, so the same value is serialized only once per pass no matter
+/// which collection system or candidate source writes it first. [`Self::clear`]
+/// empties the buffer and all memo maps.
+///
 /// See [`Updates`](super::updates::Updates) and
 /// [`Mutations`](super::mutations::Mutations).
 #[derive(Resource, Deref, DerefMut, Default)]
-pub(crate) struct SerializedData(Vec<u8>);
+pub(crate) struct SerializedData {
+    #[deref]
+    bytes: Vec<u8>,
+    entities: EntityHashMap<Range<usize>>,
+    components: HashMap<(Entity, ComponentIndex), CachedComponent>,
+    fns_ids: HashMap<FnsId, Range<usize>>,
+    ticks: HashMap<RepliconTick, Range<usize>>,
+    mappings: EntityHashMap<Range<usize>>,
+}
 
 impl SerializedData {
     pub(crate) fn write_cached_mapping(
         &mut self,
-        cached_range: &mut Option<Range<usize>>,
         entity: Entity,
         hash: u64,
     ) -> Result<Range<usize>> {
-        self.write_cached(cached_range, |serialized| {
-            serialized.write_mapping(entity, hash)
-        })
+        if let Some(range) = self.mappings.get(&entity) {
+            return Ok(range.clone());
+        }
+
+        let range = self.write_mapping(entity, hash)?;
+        self.mappings.insert(entity, range.clone());
+        Ok(range)
     }
 
+    /// Writes a component snapshot, or returns the cached range from this pass.
+    ///
+    /// Returns the range and whether the component was actually serialized. A cache
+    /// hit also restores the diff cursor produced by the first serialization, so
+    /// every client records the same cursor for the shared snapshot.
     pub(crate) fn write_cached_component(
         &mut self,
         ctx: &mut SerializeCtx,
-        cached: &mut Option<CachedComponent>,
+        entity: Entity,
+        component_index: ComponentIndex,
         component: &mut ErasedComponent,
-    ) -> Result<Range<usize>> {
-        if let Some(cached) = cached {
+    ) -> Result<(Range<usize>, bool)> {
+        if let Some(cached) = self.components.get(&(entity, component_index)) {
             ctx.diff_cursor = cached.diff_cursor;
-            return Ok(cached.range.clone());
+            return Ok((cached.range.clone(), false));
         }
 
         ctx.diff_cursor = None;
         let range = self.write_component(ctx, component)?;
-        *cached = Some(CachedComponent {
-            range: range.clone(),
-            diff_cursor: ctx.diff_cursor,
-        });
+        self.components.insert(
+            (entity, component_index),
+            CachedComponent {
+                range: range.clone(),
+                diff_cursor: ctx.diff_cursor,
+            },
+        );
+        Ok((range, true))
+    }
+
+    pub(crate) fn write_cached_entity(&mut self, entity: Entity) -> Result<Range<usize>> {
+        if let Some(range) = self.entities.get(&entity) {
+            return Ok(range.clone());
+        }
+
+        let range = self.write_entity(entity)?;
+        self.entities.insert(entity, range.clone());
         Ok(range)
     }
 
-    pub(crate) fn write_cached_entity(
-        &mut self,
-        cached_range: &mut Option<Range<usize>>,
-        entity: Entity,
-    ) -> Result<Range<usize>> {
-        self.write_cached(cached_range, |serialized| serialized.write_entity(entity))
-    }
-
-    pub(crate) fn write_cached_fns_id(
-        &mut self,
-        cached_range: &mut Option<Range<usize>>,
-        fns_id: FnsId,
-    ) -> Result<Range<usize>> {
-        self.write_cached(cached_range, |serialized| serialized.write_fns_id(fns_id))
-    }
-
-    pub(crate) fn write_cached_tick(
-        &mut self,
-        cached_range: &mut Option<Range<usize>>,
-        tick: RepliconTick,
-    ) -> Result<Range<usize>> {
-        self.write_cached(cached_range, |serialized| serialized.write_tick(tick))
-    }
-
-    /// Returns a previously written range, or writes the data and caches its range.
-    ///
-    /// Used when several replication messages need to reference the same
-    /// serialized value.
-    fn write_cached(
-        &mut self,
-        cached_range: &mut Option<Range<usize>>,
-        write: impl FnOnce(&mut Self) -> Result<Range<usize>>,
-    ) -> Result<Range<usize>> {
-        if let Some(range) = cached_range.clone() {
-            return Ok(range);
+    pub(crate) fn write_cached_fns_id(&mut self, fns_id: FnsId) -> Result<Range<usize>> {
+        if let Some(range) = self.fns_ids.get(&fns_id) {
+            return Ok(range.clone());
         }
 
-        let range = write(self)?;
-        *cached_range = Some(range.clone());
+        let range = self.write_fns_id(fns_id)?;
+        self.fns_ids.insert(fns_id, range.clone());
+        Ok(range)
+    }
 
+    pub(crate) fn write_cached_tick(&mut self, tick: RepliconTick) -> Result<Range<usize>> {
+        if let Some(range) = self.ticks.get(&tick) {
+            return Ok(range.clone());
+        }
+
+        let range = self.write_tick(tick)?;
+        self.ticks.insert(tick, range.clone());
         Ok(range)
     }
 
@@ -145,17 +159,29 @@ impl SerializedData {
         &mut self,
         write: impl FnOnce(&mut Vec<u8>) -> Result<()>,
     ) -> Result<Range<usize>> {
-        let start = self.len();
+        let start = self.bytes.len();
 
-        write(&mut self.0)?;
+        write(&mut self.bytes)?;
 
-        let end = self.len();
+        let end = self.bytes.len();
         Ok(start..end)
+    }
+
+    /// Clears the buffer and all memoized ranges for the next pass.
+    ///
+    /// Keeps the allocated memory for reuse.
+    pub(crate) fn clear(&mut self) {
+        self.bytes.clear();
+        self.entities.clear();
+        self.components.clear();
+        self.fns_ids.clear();
+        self.ticks.clear();
+        self.mappings.clear();
     }
 }
 
 /// Cached snapshot bytes and the cursor needed to track their delivery for each client.
-pub(crate) struct CachedComponent {
+struct CachedComponent {
     range: Range<usize>,
     diff_cursor: Option<DiffIndex>,
 }

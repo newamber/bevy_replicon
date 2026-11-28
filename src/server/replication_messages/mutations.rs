@@ -1,6 +1,6 @@
 use core::{mem, ops::Range, time::Duration};
 
-use bevy::{ecs::change_detection::Tick, prelude::*};
+use bevy::prelude::*;
 use log::trace;
 use postcard::experimental::{max_size::MaxSize, serialized_size};
 
@@ -151,7 +151,6 @@ impl Mutations {
         userdata: &ReplicationUserdata,
         server_tick_range: Range<usize>,
         server_tick: RepliconTick,
-        system_tick: Tick,
         timestamp: Duration,
         max_size: usize,
     ) -> Result<usize> {
@@ -171,7 +170,6 @@ impl Mutations {
 
         let mut mutate_info = MutateInfo {
             server_tick,
-            system_tick,
             timestamp,
             entities: Default::default(),
         };
@@ -201,7 +199,6 @@ impl Mutations {
                 mutate_index = ticks.next_mutate_index();
                 mutate_info = MutateInfo {
                     server_tick,
-                    system_tick,
                     timestamp,
                     entities: Default::default(),
                 };
@@ -500,7 +497,6 @@ mod tests {
                 &serialized,
                 track_mutate_messages,
                 &Default::default(),
-                Default::default(),
                 Default::default(),
                 Default::default(),
                 Default::default(),

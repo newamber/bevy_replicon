@@ -2,7 +2,7 @@ use bevy::{ecs::entity_disabling::Disabled, prelude::*, state::app::StatesPlugin
 use bevy_replicon::{
     client::confirm_history::{ConfirmHistory, EntityReplicated},
     prelude::*,
-    server::server_tick::ServerTick,
+    server::{server_tick::ServerTick, visibility::client_visibility::ClientVisibility},
     shared::replication::registry::receive_fns,
     test_app::{ServerTestAppExt, TestClientEntity},
 };
@@ -502,6 +502,70 @@ fn reenabled_client() {
     client_app.update();
 
     assert_eq!(components.iter(client_app.world()).len(), 0);
+}
+
+#[test]
+fn readmission_sends_missed_removals() {
+    let mut server_app = App::new();
+    let mut client_app = App::new();
+    for app in [&mut server_app, &mut client_app] {
+        app.add_plugins((
+            MinimalPlugins,
+            StatesPlugin,
+            RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+        ))
+        .replicate::<A>()
+        .finish();
+    }
+
+    server_app.connect_client(&mut client_app);
+
+    let server_entity = server_app.world_mut().spawn((Replicated, A)).id();
+
+    server_app.update();
+    server_app.exchange_with_client(&mut client_app);
+    client_app.update();
+    server_app.exchange_with_client(&mut client_app);
+
+    let mut components = client_app.world_mut().query::<&A>();
+    assert_eq!(components.iter(client_app.world()).len(), 1);
+
+    // Without `ClientVisibility` the client is outside the send pass: the removal is
+    // deferred until readmission instead of silently dropped.
+    let client = **client_app.world().resource::<TestClientEntity>();
+    server_app
+        .world_mut()
+        .entity_mut(client)
+        .remove::<ClientVisibility>();
+    server_app
+        .world_mut()
+        .entity_mut(server_entity)
+        .remove::<A>();
+
+    server_app.update();
+    server_app.exchange_with_client(&mut client_app);
+    client_app.update();
+
+    assert_eq!(
+        components.iter(client_app.world()).len(),
+        1,
+        "clients outside the pass should not receive removals"
+    );
+
+    server_app
+        .world_mut()
+        .entity_mut(client)
+        .insert(ClientVisibility::default());
+
+    server_app.update();
+    server_app.exchange_with_client(&mut client_app);
+    client_app.update();
+
+    assert_eq!(
+        components.iter(client_app.world()).len(),
+        0,
+        "the deferred removal should arrive before the re-send"
+    );
 }
 
 #[test]

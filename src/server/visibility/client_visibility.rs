@@ -28,7 +28,7 @@ pub struct ClientVisibility {
 
     /// Entities whose visibility changed during this tick, including regained visibility.
     ///
-    /// Their archetypes can't take the archetype fast path
+    /// Enumerated as a per-client candidate source in `collect_changes`.
     pub(crate) changed: EntityHashSet,
 
     /// Entities that got a hidden entry since the server last collected them into
@@ -201,6 +201,8 @@ impl ClientVisibility {
     }
 
     /// Returns bits for all filters that affect visibility of the given entity.
+    ///
+    /// Single point where the send pass reads the visibility mask.
     pub fn get(&self, entity: Entity) -> FiltersMask {
         self.hidden.get(&entity).copied().unwrap_or_default()
     }
