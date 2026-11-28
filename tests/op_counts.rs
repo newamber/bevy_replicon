@@ -2,7 +2,7 @@
 //!
 //! These tests pin the cost shape of change-driven collection. The pass enumerates
 //! candidate `(entity, client)` pairs from per-client sources:
-//! re-sends ([`ClientPending::resend_all`]), visibility changes, unacknowledged mutations
+//! re-evaluations ([`ClientPending::reevaluate_all`]), visibility changes, unacknowledged mutations
 //! ([`ClientPending::entities`]); and per-entity sources (`changed` / `structural` / `new`
 //! against `EntityHolders`) instead of testing every entity against every client. A pair
 //! re-enumerated by a second source is deduplicated inside `collect_pair`, which still
@@ -30,7 +30,7 @@ fn spawn_evaluates_every_pair_once() {
     let mut scenario = Scenario::new(16);
     let ops = scenario.send_pass();
 
-    // Each of the 16 clients re-sends all 16 entities (`16 * 16` evaluated pairs). The
+    // Each of the 16 clients re-evaluates all 16 entities (`16 * 16` evaluated pairs). The
     // `new` source then enumerates the same pairs again and each is deduplicated.
     assert_eq!(ops.scanned_entities, 16);
     assert_eq!(ops.pair_evaluations, 2 * 16 * 16);
@@ -153,7 +153,7 @@ fn signature_mappings() {
         .spawn((Replicated, Signature::from(0).for_client(client0)));
     app.world_mut().spawn((Replicated, Signature::from(1)));
 
-    // First pass: each of the 3 clients re-sends both entities, and the `new` source
+    // First pass: each of the 3 clients re-evaluates both entities, and the `new` source
     // enumerates them again for deduplication (`2 * 3` evaluated, `2 * 3` deduplicated).
     // Mappings are written while sending, without extra pairs.
     app.update();
@@ -383,7 +383,7 @@ fn deferred_removal() {
     assert_eq!(ops.client_ticks_lookups, 1);
 
     // Re-enabling drains `deferred.removals` (`1` pair, `1` ticks lookup) and marks the
-    // client for re-send, which re-sends the entity (`1` more evaluated pair).
+    // client for re-evaluation, which re-evaluates the entity (`1` more evaluated pair).
     app.world_mut().entity_mut(client).remove::<Disabled>();
     app.update();
     let ops = *app.world().resource::<ReplicationOps>();
@@ -593,7 +593,7 @@ fn despawn_drops_pending_pair() {
 }
 
 #[test]
-fn resend_pair_is_not_reevaluated() {
+fn reevaluate_pair_is_not_reevaluated() {
     let mut app = server_app();
     let client = app
         .world_mut()
@@ -605,7 +605,7 @@ fn resend_pair_is_not_reevaluated() {
     app.world_mut().entity_mut(client).insert(Disabled);
     app.update();
 
-    // Re-enable and change the entity on the same tick: the resend evaluates the pair
+    // Re-enable and change the entity on the same tick: the re-evaluation evaluates the pair
     // once, and the `changed` source's enumeration is deduplicated (one more pair
     // evaluation and ticks lookup, no visibility lookup).
     app.world_mut().entity_mut(client).remove::<Disabled>();
@@ -627,7 +627,7 @@ fn new_client_scans_all_entities() {
     }
     app.update();
 
-    // The new client re-sends every replicated entity; the existing client has no
+    // The new client re-evaluates every replicated entity; the existing client has no
     // candidate sources and is not evaluated.
     app.world_mut().spawn(ConnectedClient { max_size: 1200 });
     app.update();

@@ -936,6 +936,145 @@ fn visibility_gain() {
     assert_eq!(components.iter(client_app.world()).len(), 3);
 }
 
+#[test]
+fn repeated_replicated_insert_is_noop() {
+    let mut server_app = App::new();
+    let mut client_app = App::new();
+    for app in [&mut server_app, &mut client_app] {
+        app.add_plugins((
+            MinimalPlugins,
+            StatesPlugin,
+            RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+        ))
+        .replicate::<A>()
+        .finish();
+    }
+    client_app.init_resource::<InsertCount>().add_observer(
+        |_: On<Insert<A>>, mut count: ResMut<InsertCount>| {
+            count.0 += 1;
+        },
+    );
+
+    server_app.connect_client(&mut client_app);
+
+    let initial_client = client_app.world_mut().spawn(Signature::from(1)).id();
+    let server_entity = server_app
+        .world_mut()
+        .spawn((Replicated, A, Signature::from(1)))
+        .id();
+
+    server_app.update();
+    server_app.exchange_with_client(&mut client_app);
+    client_app.update();
+    server_app.exchange_with_client(&mut client_app);
+
+    assert_eq!(client_app.world().resource::<InsertCount>().0, 1);
+    assert_eq!(
+        client_app
+            .world()
+            .resource::<ServerEntityMap>()
+            .to_client()
+            .get(&server_entity),
+        Some(&initial_client)
+    );
+
+    // Spawn a fresh signature entity on the client to verify no remapping is sent.
+    client_app.world_mut().spawn(Signature::from(1));
+
+    server_app
+        .world_mut()
+        .entity_mut(server_entity)
+        .insert(Replicated);
+    server_app.update();
+
+    let mut messages = server_app.world_mut().resource_mut::<ServerMessages>();
+    assert_eq!(
+        messages.drain_sent().len(),
+        0,
+        "repeating `insert(Replicated)` on a replicated entity should be a no-op"
+    );
+
+    server_app.exchange_with_client(&mut client_app);
+    client_app.update();
+
+    assert_eq!(client_app.world().resource::<InsertCount>().0, 1);
+    assert_eq!(
+        client_app
+            .world()
+            .resource::<ServerEntityMap>()
+            .to_client()
+            .get(&server_entity),
+        Some(&initial_client)
+    );
+}
+
+#[test]
+fn repeated_replicated_insert_with_changed_component_sends_mutation_only() {
+    let mut server_app = App::new();
+    let mut client_app = App::new();
+    for app in [&mut server_app, &mut client_app] {
+        app.add_plugins((
+            MinimalPlugins,
+            StatesPlugin,
+            RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+        ))
+        .replicate::<A>()
+        .replicate::<Value>()
+        .finish();
+    }
+    client_app.init_resource::<InsertCount>().add_observer(
+        |_: On<Insert<A>>, mut count: ResMut<InsertCount>| {
+            count.0 += 1;
+        },
+    );
+
+    server_app.connect_client(&mut client_app);
+
+    let server_entity = server_app.world_mut().spawn((Replicated, A, Value(1))).id();
+
+    server_app.update();
+    server_app.exchange_with_client(&mut client_app);
+    client_app.update();
+    server_app.exchange_with_client(&mut client_app);
+
+    assert_eq!(client_app.world().resource::<InsertCount>().0, 1);
+    assert_eq!(
+        client_app
+            .world_mut()
+            .query::<&Value>()
+            .single(client_app.world())
+            .unwrap()
+            .0,
+        1
+    );
+
+    server_app
+        .world_mut()
+        .entity_mut(server_entity)
+        .insert((Replicated, Value(2)));
+
+    server_app.update();
+    server_app.exchange_with_client(&mut client_app);
+    client_app.update();
+
+    assert_eq!(client_app.world().resource::<InsertCount>().0, 1);
+    assert_eq!(
+        client_app
+            .world_mut()
+            .query::<&Value>()
+            .single(client_app.world())
+            .unwrap()
+            .0,
+        2
+    );
+}
+
+#[derive(Resource, Default)]
+struct InsertCount(usize);
+
+#[derive(Component, Deserialize, Serialize)]
+struct Value(u32);
+
 #[derive(Component, Deserialize, Serialize)]
 #[component(storage = "Table")]
 struct Table;

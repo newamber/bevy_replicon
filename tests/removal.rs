@@ -564,7 +564,7 @@ fn readmission_sends_missed_removals() {
     assert_eq!(
         components.iter(client_app.world()).len(),
         0,
-        "the deferred removal should arrive before the re-send"
+        "the deferred removal should arrive on readmission"
     );
 }
 

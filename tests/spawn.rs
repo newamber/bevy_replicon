@@ -646,7 +646,7 @@ fn visibility_gain_with_signature() {
 }
 
 #[test]
-fn readmission_resends_live_entities() {
+fn readmission_preserves_held_entities() {
     let mut server_app = App::new();
     let mut client_app = App::new();
     for app in [&mut server_app, &mut client_app] {
@@ -656,16 +656,23 @@ fn readmission_resends_live_entities() {
             RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
         ))
         .replicate::<A>()
+        .replicate::<B>()
+        .replicate::<Value>()
         .finish();
     }
+    client_app.init_resource::<InsertCount>().add_observer(
+        |_: On<Insert<A>>, mut count: ResMut<InsertCount>| {
+            count.0 += 1;
+        },
+    );
 
     server_app.connect_client(&mut client_app);
 
-    let plain = server_app.world_mut().spawn((Replicated, A)).id();
-    let signed = server_app
+    let unchanged = server_app
         .world_mut()
         .spawn((Replicated, A, Signature::from(42)))
         .id();
+    let mutated = server_app.world_mut().spawn((Replicated, A, Value(1))).id();
     let initial_client_signed = client_app.world_mut().spawn(Signature::from(42)).id();
 
     server_app.update();
@@ -673,40 +680,45 @@ fn readmission_resends_live_entities() {
     client_app.update();
     server_app.exchange_with_client(&mut client_app);
 
-    let mut replicated = client_app.world_mut().query::<(&Remote, &A)>();
-    assert_eq!(replicated.iter(client_app.world()).len(), 2);
-    {
-        let entity_map = client_app.world().resource::<ServerEntityMap>();
-        assert!(entity_map.to_client().contains_key(&plain));
-        assert_eq!(
-            entity_map.to_client().get(&signed),
-            Some(&initial_client_signed)
-        );
-    }
+    assert_eq!(client_app.world().resource::<InsertCount>().0, 2);
+    let client_mutated = *client_app
+        .world()
+        .resource::<ServerEntityMap>()
+        .to_client()
+        .get(&mutated)
+        .unwrap();
+    assert_eq!(
+        client_app.world().get::<Value>(client_mutated).unwrap().0,
+        1
+    );
 
-    // Leave the send pass and clear all remote entities on the client while away.
+    // Leave the send pass: unchanged held entities stay held, while mutations, insertions,
+    // and newly spawned entities happen while the client is away.
     let client = **client_app.world().resource::<TestClientEntity>();
     server_app
         .world_mut()
         .entity_mut(client)
         .remove::<ClientVisibility>();
-    let remote_entities: Vec<_> = client_app
-        .world_mut()
-        .query_filtered::<Entity, With<Remote>>()
-        .iter(client_app.world())
-        .collect();
-    for entity in remote_entities {
-        client_app.world_mut().despawn(entity);
-    }
-    let fresh_client_signed = client_app.world_mut().spawn(Signature::from(42)).id();
+    client_app.world_mut().spawn(Signature::from(42));
+
+    server_app.world_mut().get_mut::<Value>(mutated).unwrap().0 = 2;
+    server_app.world_mut().entity_mut(mutated).insert(B);
+    let newly_spawned = server_app.world_mut().spawn((Replicated, A, Value(3))).id();
 
     server_app.update();
     server_app.exchange_with_client(&mut client_app);
     client_app.update();
-    assert_eq!(replicated.iter(client_app.world()).len(), 0);
 
-    // Re-insert `ClientVisibility` without mutating either server entity: readmission
-    // releases holdings and re-sends all live replicated entities, including `Signature` mappings.
+    let mut remote = client_app.world_mut().query::<&Remote>();
+    assert_eq!(remote.iter(client_app.world()).len(), 2);
+    assert_eq!(
+        client_app.world().get::<Value>(client_mutated).unwrap().0,
+        1
+    );
+    assert!(client_app.world().get::<B>(client_mutated).is_none());
+
+    // Readmission re-evaluates live entities without releasing holdings: unchanged entities
+    // are neither re-inserted nor remapped, while missed mutations, insertions, and spawns arrive.
     server_app
         .world_mut()
         .entity_mut(client)
@@ -715,15 +727,29 @@ fn readmission_resends_live_entities() {
     server_app.exchange_with_client(&mut client_app);
     client_app.update();
 
-    assert_eq!(replicated.iter(client_app.world()).len(), 2);
+    assert_eq!(client_app.world().resource::<InsertCount>().0, 3);
+    assert_eq!(remote.iter(client_app.world()).len(), 3);
+
     let entity_map = client_app.world().resource::<ServerEntityMap>();
-    assert!(entity_map.to_client().contains_key(&plain));
     assert_eq!(
-        entity_map.to_client().get(&signed),
-        Some(&fresh_client_signed)
+        entity_map.to_client().get(&unchanged),
+        Some(&initial_client_signed)
     );
-    assert!(client_app.world().get::<A>(fresh_client_signed).is_some());
+    let client_new = *entity_map.to_client().get(&newly_spawned).unwrap();
+    assert_eq!(
+        client_app.world().get::<Value>(client_mutated).unwrap().0,
+        2
+    );
+    assert!(client_app.world().get::<B>(client_mutated).is_some());
+    assert!(client_app.world().get::<A>(client_new).is_some());
+    assert_eq!(client_app.world().get::<Value>(client_new).unwrap().0, 3);
 }
+
+#[derive(Resource, Default)]
+struct InsertCount(usize);
+
+#[derive(Component, Deserialize, Serialize)]
+struct Value(u32);
 
 #[derive(Component, Deserialize, Serialize)]
 struct A;

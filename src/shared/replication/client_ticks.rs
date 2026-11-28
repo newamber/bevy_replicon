@@ -146,11 +146,11 @@ pub(crate) struct EntityTicks {
     /// older than this update tick are assumed to have been acknowledged by the client.
     pub(crate) server_tick: RepliconTick,
 
-    /// The server tick at which this pair was last evaluated by the send pass.
+    /// The send pass counter at which this pair was last evaluated by the send pass.
     ///
     /// Used to deduplicate `(entity, client)` pairs that are enumerated by more than one
     /// candidate source during the same pass.
-    pub(crate) visited: RepliconTick,
+    pub(crate) visited: u64,
 
     /// The list of components that were replicated on this tick.
     pub(crate) components: ComponentMask,
@@ -175,10 +175,10 @@ pub(crate) struct EntityTicks {
 }
 
 impl EntityTicks {
-    pub(crate) fn new(server_tick: RepliconTick, components: ComponentMask) -> Self {
+    pub(crate) fn new(server_tick: RepliconTick, visited: u64, components: ComponentMask) -> Self {
         Self {
             server_tick,
-            visited: server_tick,
+            visited,
             components,
             has_removals: false,
             diff_cursors: Default::default(),

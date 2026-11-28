@@ -43,9 +43,22 @@ pub(crate) struct TickChanges {
     /// Per-entity change views indexed by `Entity::index`; stale slots are reinitialized when
     /// the index is reused by another generation.
     views: Vec<EntityView>,
+
+    /// Monotonic send-pass counter used to deduplicate `(entity, client)` pairs.
+    ///
+    /// Starts at `0`; [`Self::begin_pass`] always returns a non-zero value.
+    pass: u64,
 }
 
 impl TickChanges {
+    /// Advances and returns the pass counter used to deduplicate `(entity, client)` pairs.
+    ///
+    /// Skips `0` on wrap so `0` is never a valid pass number.
+    pub(crate) fn begin_pass(&mut self) -> u64 {
+        self.pass = self.pass.wrapping_add(1).max(1);
+        self.pass
+    }
+
     /// Records that the scan saw `component` changed on `entity`, stamped with `server_tick`.
     pub(crate) fn record_changed(
         &mut self,

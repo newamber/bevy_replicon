@@ -1735,6 +1735,144 @@ fn hidden_component() {
     );
 }
 
+#[test]
+fn same_tick_send_pass_preserves_pending_and_applies_insertions() {
+    let mut server_app = App::new();
+    let mut client_app = App::new();
+    for app in [&mut server_app, &mut client_app] {
+        app.add_plugins((
+            MinimalPlugins,
+            StatesPlugin,
+            RepliconPlugins.set(ServerPlugin {
+                tick_schedule: None,
+                ..Default::default()
+            }),
+        ))
+        .replicate::<BoolComponent>()
+        .replicate::<TestComponent>()
+        .finish();
+    }
+
+    server_app.connect_client(&mut client_app);
+
+    let e_pending = server_app
+        .world_mut()
+        .spawn((Replicated, BoolComponent(false)))
+        .id();
+    let e_insert = server_app
+        .world_mut()
+        .spawn((Replicated, BoolComponent(false)))
+        .id();
+
+    // Tick 1: replicate both entities and acknowledge them.
+    server_app
+        .world_mut()
+        .resource_mut::<ServerTick>()
+        .increment();
+    server_app.update();
+    server_app.exchange_with_client(&mut client_app);
+    client_app.update();
+    server_app.exchange_with_client(&mut client_app);
+
+    // Tick 2: mutate both entities, but drop the sent messages so they stay pending.
+    server_app
+        .world_mut()
+        .get_mut::<BoolComponent>(e_pending)
+        .unwrap()
+        .0 = true;
+    server_app
+        .world_mut()
+        .get_mut::<BoolComponent>(e_insert)
+        .unwrap()
+        .0 = true;
+    server_app
+        .world_mut()
+        .resource_mut::<ServerTick>()
+        .increment();
+    server_app.update();
+    server_app
+        .world_mut()
+        .resource_mut::<ServerMessages>()
+        .drain_sent()
+        .for_each(drop);
+
+    // Same-tick pass (`increment_by(0)`): inserting a new component must still be sent
+    // immediately instead of being deduplicated against the unchanged `ServerTick`.
+    server_app
+        .world_mut()
+        .entity_mut(e_insert)
+        .insert(TestComponent);
+    server_app
+        .world_mut()
+        .resource_mut::<ServerTick>()
+        .increment_by(0);
+    server_app.update();
+    server_app.exchange_with_client(&mut client_app);
+    client_app.update();
+    server_app.exchange_with_client(&mut client_app);
+
+    let entity_map = client_app.world().resource::<ServerEntityMap>();
+    let client_pending = *entity_map.to_client().get(&e_pending).unwrap();
+    let client_insert = *entity_map.to_client().get(&e_insert).unwrap();
+    assert!(
+        client_app
+            .world()
+            .get::<TestComponent>(client_insert)
+            .is_some()
+    );
+    assert!(
+        client_app
+            .world()
+            .get::<BoolComponent>(client_pending)
+            .unwrap()
+            .0
+    );
+
+    // Verify an unacknowledged pending entry survives a same-tick pass when packets are lost.
+    server_app
+        .world_mut()
+        .get_mut::<BoolComponent>(e_pending)
+        .unwrap()
+        .0 = false;
+    server_app
+        .world_mut()
+        .resource_mut::<ServerTick>()
+        .increment();
+    server_app.update();
+    server_app
+        .world_mut()
+        .resource_mut::<ServerMessages>()
+        .drain_sent()
+        .for_each(drop);
+
+    server_app
+        .world_mut()
+        .resource_mut::<ServerTick>()
+        .increment_by(0);
+    server_app.update();
+    server_app
+        .world_mut()
+        .resource_mut::<ServerMessages>()
+        .drain_sent()
+        .for_each(drop);
+
+    server_app
+        .world_mut()
+        .resource_mut::<ServerTick>()
+        .increment();
+    server_app.update();
+    server_app.exchange_with_client(&mut client_app);
+    client_app.update();
+
+    assert!(
+        !client_app
+            .world()
+            .get::<BoolComponent>(client_pending)
+            .unwrap()
+            .0
+    );
+}
+
 #[derive(Component, Deserialize, Serialize)]
 struct TestComponent;
 

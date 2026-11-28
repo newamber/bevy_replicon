@@ -178,12 +178,12 @@ impl Plugin for ServerPlugin {
             .add_observer(handle_connect)
             .add_observer(handle_disconnect)
             .add_observer(check_mutation_ticks)
-            .add_observer(mark_resend::<Insert<ClientTicks>>)
-            .add_observer(mark_resend::<Insert<ClientVisibility>>)
-            .add_observer(mark_resend::<Remove<Disabled>>)
+            .add_observer(mark_reevaluate::<Insert<ClientTicks>>)
+            .add_observer(mark_reevaluate::<Insert<ClientVisibility>>)
+            .add_observer(mark_reevaluate::<Remove<Disabled>>)
             // Bevy runs the `()` observers only on archetypes with a component observer, hence `Replicated`.
             .add_observer(record_new)
-            .add_observer(record_structural::<Insert<()>>)
+            .add_observer(record_structural::<Add<()>>)
             .add_observer(record_structural::<Remove<()>>)
             .add_observer(buffer_despawn)
             .add_observer(cleanup_unreplicated)
@@ -327,12 +327,13 @@ fn check_mutation_ticks(check: On<CheckChangeTicks>, mut changes: ResMut<TickCha
     }
 }
 
-/// Marks a client for a full re-send when it (re)enters the send pass.
+/// Marks a client for full re-evaluation when it (re)enters the send pass.
 ///
 /// Registered on `Insert<ClientTicks>`, `Insert<ClientVisibility>` and `Remove<Disabled>`:
-/// a client that was outside the pass may have cleared its remote entities, so on readmission
-/// it releases all holdings and replicates every entity again.
-fn mark_resend<E>(event: On<E>, mut client_pending: Query<&mut ClientPending, Allow<Disabled>>)
+/// while outside the pass, the client kept its `ClientTicks`, so on readmission it
+/// re-evaluates all live replicated entities to send missed mutations, insertions, and spawns
+/// without releasing existing holdings.
+fn mark_reevaluate<E>(event: On<E>, mut client_pending: Query<&mut ClientPending, Allow<Disabled>>)
 where
     E: EventPattern,
     E::Event: EntityEvent + for<'a> Event<Trigger<'a> = EntityComponentsTrigger<'a>>,
@@ -342,18 +343,18 @@ where
         return;
     }
     if let Ok(mut pending) = client_pending.get_mut(event.event().event_target()) {
-        pending.resend_all = true;
+        pending.reevaluate_all = true;
     }
 }
 
 /// Records entities that became replicated this tick.
 fn record_new(
-    insert: On<Insert<Replicated>>,
+    add: On<Add<Replicated>>,
     state: Res<State<ServerState>>,
     mut changes: ResMut<TickChanges>,
 ) {
     if *state == ServerState::Running {
-        changes.new.insert(insert.entity);
+        changes.new.insert(add.entity);
     }
 }
 
@@ -371,6 +372,9 @@ fn record_structural<E>(
     E::Event: EntityEvent + for<'a> Event<Trigger<'a> = EntityComponentsTrigger<'a>>,
 {
     if *state != ServerState::Running {
+        return;
+    }
+    if event.trigger().components.is_empty() {
         return;
     }
     // `None` means the entity is being despawned.
@@ -834,8 +838,8 @@ fn collect_removals(
 /// 1. The scan fills [`TickChanges::changed`] and per-component change ticks in
 ///    [`TickChanges::views`]; structural observers fill [`TickChanges::structural`] and
 ///    [`TickChanges::new`] between passes.
-/// 2. Per-client sources enumerate pairs for each client in the pass: re-sends
-///    ([`ClientPending::resend_all`]), visibility changes
+/// 2. Per-client sources enumerate pairs for each client in the pass: re-evaluations
+///    ([`ClientPending::reevaluate_all`]), visibility changes
 ///    ([`ClientVisibility::changed`]), and unacknowledged mutations
 ///    ([`ClientPending::entities`]).
 /// 3. Per-entity sources enumerate `changed`, `structural`, and `new` entities against their
@@ -925,6 +929,7 @@ fn collect_changes(
         }
     }
 
+    let pass = changes.begin_pass();
     let mut ctx = CollectCtx {
         entities,
         archetypes,
@@ -939,6 +944,7 @@ fn collect_changes(
         holders: &mut holders,
         changes: &changes,
         server_tick: **server_tick,
+        pass,
         component_storages: &mut component_storages,
         ops: &mut ops,
     };
@@ -953,20 +959,12 @@ fn collect_changes(
         };
 
         // Swap out the previous pass's pending list before running per-client sources so
-        // pairs newly pushed into `pass.pending.entities` by resend or visibility evaluation
-        // are preserved for the next pass instead of being consumed and skipped as visited.
+        // pairs newly pushed into `pass.pending.entities` by re-evaluation or visibility
+        // evaluation are preserved for the next pass instead of being consumed and skipped as visited.
         pending_buffer.clear();
         mem::swap(&mut pass.pending.entities, &mut *pending_buffer);
 
-        if pass.pending.resend_all {
-            pass.pending.resend_all = false;
-            pending_buffer.clear();
-            entities_buffer.clear();
-            entities_buffer.extend(pass.ticks.held_entities());
-            for entity in entities_buffer.drain(..) {
-                trace!("releasing `{entity}` for re-send to client `{client_entity}`");
-                ctx.holders.release(&mut pass.ticks, pass.index, entity);
-            }
+        if pass.pending.reevaluate_all {
             let replicated_archetypes = ctx.replicated_archetypes;
             let archetypes = ctx.archetypes;
             for replicated_archetype in replicated_archetypes.iter() {
@@ -981,22 +979,25 @@ fn collect_changes(
                     collect_pair(&mut ctx, &signatures, entity, location, &mut pass)?;
                 }
             }
-        }
+            pass.pending.reevaluate_all = false;
+            pass.visibility.changed.clear();
+            pending_buffer.clear();
+        } else {
+            entities_buffer.clear();
+            entities_buffer.extend(pass.visibility.changed.drain());
+            for entity in entities_buffer.drain(..) {
+                let Some(location) = ctx.resolve(entity) else {
+                    continue;
+                };
+                collect_pair(&mut ctx, &signatures, entity, location, &mut pass)?;
+            }
 
-        entities_buffer.clear();
-        entities_buffer.extend(pass.visibility.changed.drain());
-        for entity in entities_buffer.drain(..) {
-            let Some(location) = ctx.resolve(entity) else {
-                continue;
-            };
-            collect_pair(&mut ctx, &signatures, entity, location, &mut pass)?;
-        }
-
-        for entity in pending_buffer.drain(..) {
-            let Some(location) = ctx.resolve(entity) else {
-                continue;
-            };
-            collect_pair(&mut ctx, &signatures, entity, location, &mut pass)?;
+            for entity in pending_buffer.drain(..) {
+                let Some(location) = ctx.resolve(entity) else {
+                    continue;
+                };
+                collect_pair(&mut ctx, &signatures, entity, location, &mut pass)?;
+            }
         }
     }
 
@@ -1115,6 +1116,7 @@ struct CollectCtx<'w, 's, 'a> {
     holders: &'a mut EntityHolders,
     changes: &'a TickChanges,
     server_tick: RepliconTick,
+    pass: u64,
     component_storages: &'a mut SmallVec<[ComponentMetadata<'w>; 8]>,
     ops: &'a mut OpsSink,
 }
@@ -1147,10 +1149,10 @@ fn collect_pair(
     ctx.ops.record(ReplicationOp::ClientTicksLookup, 1);
     match pass.ticks.entity_ticks_mut(entity) {
         Some(entity_ticks) => {
-            if entity_ticks.visited == ctx.server_tick {
+            if entity_ticks.visited == ctx.pass {
                 return Ok(());
             }
-            entity_ticks.visited = ctx.server_tick;
+            entity_ticks.visited = ctx.pass;
         }
         None => {
             if !pass.pending.planned_unheld.insert(entity) {
@@ -1336,6 +1338,7 @@ fn collect_pair(
             pass.index,
             entity,
             ctx.server_tick,
+            ctx.pass,
             pass.updates.take_changed_components(),
             pass.updates.take_changed_diff_cursors(),
         );
@@ -1378,6 +1381,7 @@ fn update_ticks(
     index: ClientIndex,
     entity: Entity,
     server_tick: RepliconTick,
+    pass: u64,
     components: ComponentMask,
     diff_cursors: DiffCursors,
 ) {
@@ -1391,7 +1395,7 @@ fn update_ticks(
             ticks,
             index,
             entity,
-            EntityTicks::new(server_tick, components),
+            EntityTicks::new(server_tick, pass, components),
         ),
     };
 
@@ -1576,11 +1580,11 @@ struct ClientPending {
     /// from a disabled period can't block readmission.
     planned_unheld: EntityHashSet,
 
-    /// Whether the client must re-send every replicated entity.
+    /// Whether the client must re-evaluate every replicated entity.
     ///
-    /// Set by [`mark_resend`] when the client (re)enters the pass; releases all holdings and
-    /// replicates every entity again since the client may have cleared its remote entities.
-    resend_all: bool,
+    /// Set by [`mark_reevaluate`] when the client (re)enters the pass so missed mutations,
+    /// insertions, and spawns are collected without releasing existing holdings.
+    reevaluate_all: bool,
 }
 
 /// Marker that enables replication and all events for a client.
@@ -1721,12 +1725,12 @@ mod tests {
         {
             let mut pending = app.world_mut().get_mut::<ClientPending>(client).unwrap();
             pending.entities.push(entity);
-            pending.resend_all = false;
+            pending.reevaluate_all = false;
         }
         app.world_mut().entity_mut(client).insert(Disabled);
         app.world_mut().entity_mut(client).remove::<Disabled>();
         let pending = app.world().get::<ClientPending>(client).unwrap();
-        assert!(pending.resend_all);
+        assert!(pending.reevaluate_all);
         assert_eq!(pending.entities, vec![entity]);
     }
 }
