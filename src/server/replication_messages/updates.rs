@@ -70,7 +70,7 @@ pub(crate) struct Updates {
 
 impl Updates {
     /// Returns the number of entity mappings added since the last clear.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "client"))]
     pub(crate) fn mappings_len(&self) -> usize {
         self.mappings.len()
     }
@@ -131,6 +131,16 @@ impl Updates {
             "diff cursors should be taken before next entity is written"
         );
         self.changed_entity_added = false;
+    }
+
+    /// Discards any partial entity changes written since [`Self::start_entity_changes`].
+    pub(crate) fn discard_entity_changes(&mut self) {
+        if self.changed_entity_added {
+            self.changes.pop();
+            self.changed_entity_added = false;
+        }
+        self.changed_components = Default::default();
+        self.changed_diff_cursors.clear();
     }
 
     /// Returns `true` if [`Self::add_changed_entity`] were called since the last
@@ -390,6 +400,9 @@ impl Updates {
         self.despawns.clear();
         self.changes.clear();
         self.removals.clear();
+        self.changed_components = Default::default();
+        self.changed_diff_cursors.clear();
+        self.changed_entity_added = false;
     }
 }
 

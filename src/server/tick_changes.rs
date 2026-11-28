@@ -16,11 +16,17 @@ use crate::{prelude::*, shared::replication::registry::ComponentIndex};
 
 /// Entities and components changed since the last send pass.
 ///
-/// `changed`, `structural`, and `new` are per-pass collections: structural observers write
-/// `structural` and `new` between passes, the scan writes `changed` at the start of the pass,
-/// and all three are cleared when the pass ends. [`Self::views`] persists across passes so
-/// that clients can compare [`ClientTicks`](crate::shared::replication::client_ticks::ClientTicks)
-/// acknowledgment ticks against the tick at which each component last changed.
+/// Structural observers write `structural`, `new`, and `pending_release` between passes;
+/// `pending_release` is drained up front in `collect_changes` before candidate evaluation so
+/// stale holdings are released once per re-entry. The scan clears and refills `changed` at the
+/// start of each pass. When a pass completes, [`Self::end_pass`] records `last_tick` and clears
+/// `changed`, `structural`, and `new` (along with `pending_release`). If a pass fails before
+/// reaching [`Self::end_pass`], `last_tick` does not advance and `changed`, `structural`, and
+/// `new` survive into the retry pass (where `changed` is cleared and rebuilt by the rescan,
+/// while `structural` and `new` persist until a pass completes). [`Self::views`] persists across
+/// passes so that clients can compare
+/// [`ClientTicks`](crate::shared::replication::client_ticks::ClientTicks) acknowledgment ticks
+/// against the tick at which each component last changed.
 #[derive(Resource, Default)]
 pub(crate) struct TickChanges {
     /// Change-detection tick of the last scan; `None` before the first pass.
@@ -35,10 +41,19 @@ pub(crate) struct TickChanges {
     /// entities are enumerated so pending removals can be merged into update messages.
     pub(crate) structural: EntityHashSet,
 
-    /// Entities that gained `Replicated` since the last pass.
+    /// Entities that gained `Replicated` since the last completed pass.
     ///
-    /// Enumerated against all clients in the pass since no client can hold them yet.
+    /// Enumerated against all clients in the pass so every client that does not yet hold them
+    /// receives them.
     pub(crate) new: EntityHashSet,
+
+    /// Newly replicated entities whose stale holdings still need to be released once before
+    /// their first send pass.
+    ///
+    /// Populated alongside [`Self::new`] when an entity gains `Replicated`, and drained up front
+    /// in `collect_changes` so a retry after an error preserves holdings created before the
+    /// failure.
+    pub(crate) pending_release: EntityHashSet,
 
     /// Per-entity change views indexed by `Entity::index`; stale slots are reinitialized when
     /// the index is reused by another generation.
@@ -99,12 +114,24 @@ impl TickChanges {
             .map(|position| view.changed_at[position].1)
     }
 
+    /// Records that `entity` gained `Replicated` and schedules a one-time release of any
+    /// stale holdings from an earlier replication period.
+    pub(crate) fn record_new(&mut self, entity: Entity) {
+        self.new.insert(entity);
+        self.pending_release.insert(entity);
+    }
+
     /// Marks the pass as complete: records the scanned tick and clears per-pass collections.
+    ///
+    /// Skipped if `collect_changes` returns an error so `last_tick` does not advance and
+    /// `structural` and `new` survive for the retry (`changed` is cleared up front before the
+    /// next scan).
     pub(crate) fn end_pass(&mut self, last_tick: Tick) {
         self.last_tick = Some(last_tick);
         self.changed.clear();
         self.structural.clear();
         self.new.clear();
+        self.pending_release.clear();
     }
 }
 

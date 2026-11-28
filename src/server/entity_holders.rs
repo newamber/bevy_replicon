@@ -112,7 +112,13 @@ impl EntityHolders {
         index: ClientIndex,
         entity: Entity,
     ) -> Option<EntityTicks> {
-        let entity_ticks = ticks.remove_held(entity)?;
+        let Some(entity_ticks) = ticks.remove_held(entity) else {
+            debug_assert!(
+                self.get(entity).binary_search(&index).is_err(),
+                "`{index:?}` is still listed in `EntityHolders` for `{entity}` without `ClientTicks`",
+            );
+            return None;
+        };
         self.remove(entity, index);
         Some(entity_ticks)
     }

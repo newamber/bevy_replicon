@@ -1,4 +1,4 @@
-use bevy::{prelude::*, state::app::StatesPlugin};
+use bevy::{ecs::entity_disabling::Disabled, prelude::*, state::app::StatesPlugin};
 use bevy_replicon::{
     client::confirm_history::ConfirmHistory,
     prelude::*,
@@ -743,6 +743,63 @@ fn readmission_preserves_held_entities() {
     assert!(client_app.world().get::<B>(client_mutated).is_some());
     assert!(client_app.world().get::<A>(client_new).is_some());
     assert_eq!(client_app.world().get::<Value>(client_new).unwrap().0, 3);
+
+    // Also verify readmission via `Remove<Disabled>`: leave the send pass while disabled,
+    // keep held entities un-remapped and un-reinserted, and receive missed changes on return.
+    server_app.exchange_with_client(&mut client_app);
+    server_app.world_mut().entity_mut(client).insert(Disabled);
+    client_app.world_mut().spawn(Signature::from(42));
+
+    server_app
+        .world_mut()
+        .get_mut::<Value>(newly_spawned)
+        .unwrap()
+        .0 = 4;
+    server_app.world_mut().entity_mut(newly_spawned).insert(B);
+    let disabled_spawned = server_app.world_mut().spawn((Replicated, A, Value(5))).id();
+
+    server_app.update();
+    server_app.exchange_with_client(&mut client_app);
+    client_app.update();
+
+    let mut remote = client_app.world_mut().query::<&Remote>();
+    assert_eq!(remote.iter(client_app.world()).len(), 3);
+    assert_eq!(client_app.world().get::<Value>(client_new).unwrap().0, 3);
+    assert!(client_app.world().get::<B>(client_new).is_none());
+
+    server_app
+        .world_mut()
+        .entity_mut(client)
+        .remove::<Disabled>();
+    server_app.update();
+    server_app.exchange_with_client(&mut client_app);
+    client_app.update();
+
+    assert_eq!(client_app.world().resource::<InsertCount>().0, 4);
+    assert_eq!(remote.iter(client_app.world()).len(), 4);
+
+    let entity_map = client_app.world().resource::<ServerEntityMap>();
+    assert_eq!(
+        entity_map.to_client().get(&unchanged),
+        Some(&initial_client_signed)
+    );
+    let client_disabled_spawned = *entity_map.to_client().get(&disabled_spawned).unwrap();
+    assert_eq!(client_app.world().get::<Value>(client_new).unwrap().0, 4);
+    assert!(client_app.world().get::<B>(client_new).is_some());
+    assert!(
+        client_app
+            .world()
+            .get::<A>(client_disabled_spawned)
+            .is_some()
+    );
+    assert_eq!(
+        client_app
+            .world()
+            .get::<Value>(client_disabled_spawned)
+            .unwrap()
+            .0,
+        5
+    );
 }
 
 #[derive(Resource, Default)]

@@ -114,7 +114,7 @@ impl Mutations {
     }
 
     /// Removes last added entity from [`Self::add_entity`] and returns it.
-    pub(super) fn pop(&mut self) -> Option<EntityMutations> {
+    pub(crate) fn pop(&mut self) -> Option<EntityMutations> {
         self.entity_location
             .take()
             .and_then(|location| match location {

@@ -354,7 +354,7 @@ fn record_new(
     mut changes: ResMut<TickChanges>,
 ) {
     if *state == ServerState::Running {
-        changes.new.insert(add.entity);
+        changes.record_new(add.entity);
     }
 }
 
@@ -879,10 +879,12 @@ fn collect_changes(
     ),
 ) -> Result<()> {
     replicated_archetypes.update(archetypes, &rules, &receive_markers);
+    removal_buffer.clear();
 
     // The scan records this pass's delta: which entities changed and the server tick at which
     // each component was last seen changing. Before the first scan every replicated entity is
     // treated as new.
+    changes.changed.clear();
     let mut component_storages: SmallVec<[ComponentMetadata; 8]> = SmallVec::new();
     for replicated_archetype in replicated_archetypes.iter() {
         // SAFETY: all IDs from replicated archetypes obtained from real archetypes.
@@ -916,11 +918,14 @@ fn collect_changes(
     }
 
     // Entities re-entering replication may still be held from before they left: the
-    // scan never saw changes made while they were un-replicated. Release those stale
-    // holdings so the pairs resynchronize with insertions like first-time replication.
-    // `collect_removals` already ran, so buffered removals reached the holders first.
-    for &entity in changes.new.iter() {
-        indices_buffer.extend(holders.get(entity));
+    // scan never saw changes made while they were un-replicated. Drain `pending_release`
+    // so stale holdings are released once per re-entry; on a retried pass after an error,
+    // `new` still survives but `pending_release` is already empty, preserving holdings
+    // created before the failure. `collect_removals` already ran, so buffered removals
+    // reached the holders first.
+    for entity in changes.pending_release.drain() {
+        // Highest index first, so each release removes the last holder.
+        indices_buffer.extend(holders.get(entity).iter().rev());
         for index in indices_buffer.drain(..) {
             let Ok((_, _, _, mut ticks, _, _, _, _)) = clients.get_mut(slots.client(index)) else {
                 continue;
@@ -952,57 +957,22 @@ fn collect_changes(
     client_buffer.clear();
     client_buffer.extend(clients.iter().map(|(client, ..)| client));
 
-    // Per-client sources: re-sends, visibility changes, and unacknowledged mutations.
+    // Per-client sources: re-evaluations, visibility changes, and unacknowledged mutations.
     for &client_entity in client_buffer.iter() {
         let Some(mut pass) = clients.get_mut(client_entity).ok().map(ClientPass::new) else {
             continue;
         };
-
-        // Swap out the previous pass's pending list before running per-client sources so
-        // pairs newly pushed into `pass.pending.entities` by re-evaluation or visibility
-        // evaluation are preserved for the next pass instead of being consumed and skipped as visited.
-        pending_buffer.clear();
-        mem::swap(&mut pass.pending.entities, &mut *pending_buffer);
-
-        if pass.pending.reevaluate_all {
-            let replicated_archetypes = ctx.replicated_archetypes;
-            let archetypes = ctx.archetypes;
-            for replicated_archetype in replicated_archetypes.iter() {
-                // SAFETY: all IDs from replicated archetypes obtained from real archetypes.
-                let archetype =
-                    unsafe { archetypes.get(replicated_archetype.id).unwrap_unchecked() };
-                for archetype_entity in archetype.entities() {
-                    let entity = archetype_entity.id();
-                    let Some(location) = ctx.resolve(entity) else {
-                        continue;
-                    };
-                    collect_pair(&mut ctx, &signatures, entity, location, &mut pass)?;
-                }
-            }
-            pass.pending.reevaluate_all = false;
-            pass.visibility.changed.clear();
-            pending_buffer.clear();
-        } else {
-            entities_buffer.clear();
-            entities_buffer.extend(pass.visibility.changed.drain());
-            for entity in entities_buffer.drain(..) {
-                let Some(location) = ctx.resolve(entity) else {
-                    continue;
-                };
-                collect_pair(&mut ctx, &signatures, entity, location, &mut pass)?;
-            }
-
-            for entity in pending_buffer.drain(..) {
-                let Some(location) = ctx.resolve(entity) else {
-                    continue;
-                };
-                collect_pair(&mut ctx, &signatures, entity, location, &mut pass)?;
-            }
-        }
+        collect_client_sources(
+            &mut ctx,
+            &signatures,
+            &mut pass,
+            &mut entities_buffer,
+            &mut pending_buffer,
+        )?;
     }
 
-    // Per-entity sources: changed, structural, and new entities against their holders, or all
-    // clients in the pass for new entities since no client can hold them yet.
+    // Per-entity sources: changed and structural entities against their holders, and new
+    // entities against all clients in the pass (a retry skips pairs already held cleanly).
     seen.clear();
     for entity in changes
         .changed
@@ -1023,7 +993,10 @@ fn collect_changes(
                 else {
                     continue;
                 };
-                collect_pair(&mut ctx, &signatures, entity, location, &mut pass)?;
+                if let Err(err) = collect_pair(&mut ctx, &signatures, entity, location, &mut pass) {
+                    pass.pending.entities.push(entity);
+                    return Err(err);
+                }
             }
         } else {
             indices_buffer.extend(ctx.holders.get(entity));
@@ -1035,13 +1008,86 @@ fn collect_changes(
                 else {
                     continue;
                 };
-                collect_pair(&mut ctx, &signatures, entity, location, &mut pass)?;
+                if let Err(err) = collect_pair(&mut ctx, &signatures, entity, location, &mut pass) {
+                    pass.pending.entities.push(entity);
+                    return Err(err);
+                }
             }
         }
     }
 
     changes.end_pass(**change_tick);
-    removal_buffer.clear();
+
+    Ok(())
+}
+
+/// Enumerates and evaluates per-client candidate sources, preserving unconsumed entries and
+/// pushing the failing entity back into [`ClientPending::entities`] if `collect_pair` fails.
+fn collect_client_sources(
+    ctx: &mut CollectCtx,
+    signatures: &Query<&Signature>,
+    pass: &mut ClientPass,
+    entities_buffer: &mut Vec<Entity>,
+    pending_buffer: &mut Vec<Entity>,
+) -> Result<()> {
+    // Swap out the previous pass's pending list before running per-client sources so
+    // pairs newly pushed into `pass.pending.entities` by re-evaluation or visibility
+    // evaluation are preserved for the next pass instead of being consumed and skipped as visited.
+    pending_buffer.clear();
+    mem::swap(&mut pass.pending.entities, pending_buffer);
+
+    if pass.pending.reevaluate_all {
+        let replicated_archetypes = ctx.replicated_archetypes;
+        let archetypes = ctx.archetypes;
+        for replicated_archetype in replicated_archetypes.iter() {
+            // SAFETY: all IDs from replicated archetypes obtained from real archetypes.
+            let archetype = unsafe { archetypes.get(replicated_archetype.id).unwrap_unchecked() };
+            for archetype_entity in archetype.entities() {
+                let entity = archetype_entity.id();
+                let Some(location) = ctx.resolve(entity) else {
+                    continue;
+                };
+                if let Err(err) = collect_pair(ctx, signatures, entity, location, pass) {
+                    pass.pending.entities.append(pending_buffer);
+                    pass.pending.entities.push(entity);
+                    return Err(err);
+                }
+            }
+        }
+        pass.pending.reevaluate_all = false;
+        pass.visibility.changed.clear();
+        pending_buffer.clear();
+    } else {
+        entities_buffer.clear();
+        entities_buffer.extend(pass.visibility.changed.drain());
+        for (i, &entity) in entities_buffer.iter().enumerate() {
+            let Some(location) = ctx.resolve(entity) else {
+                continue;
+            };
+            if let Err(err) = collect_pair(ctx, signatures, entity, location, pass) {
+                pass.visibility
+                    .changed
+                    .extend(entities_buffer[i..].iter().copied());
+                pass.pending.entities.append(pending_buffer);
+                pass.pending.entities.push(entity);
+                return Err(err);
+            }
+        }
+        entities_buffer.clear();
+
+        for (i, &entity) in pending_buffer.iter().enumerate() {
+            let Some(location) = ctx.resolve(entity) else {
+                continue;
+            };
+            if let Err(err) = collect_pair(ctx, signatures, entity, location, pass) {
+                pass.pending
+                    .entities
+                    .extend(pending_buffer[i..].iter().copied());
+                return Err(err);
+            }
+        }
+        pending_buffer.clear();
+    }
 
     Ok(())
 }
@@ -1164,6 +1210,21 @@ fn collect_pair(
     pass.updates.start_entity_changes();
     pass.mutations.start_entity();
 
+    let result = collect_pair_components(ctx, signatures, entity, location, pass);
+    if result.is_err() {
+        pass.updates.discard_entity_changes();
+        pass.mutations.pop();
+    }
+    result
+}
+
+fn collect_pair_components(
+    ctx: &mut CollectCtx,
+    signatures: &Query<&Signature>,
+    entity: Entity,
+    location: EntityLocation,
+    pass: &mut ClientPass,
+) -> Result<()> {
     // `ClientVisibility::get` is the single point where the visibility mask is read.
     ctx.ops.record(ReplicationOp::VisibilityLookup, 1);
     let mask = pass.visibility.get(entity);
@@ -1320,6 +1381,14 @@ fn collect_pair(
     let starts_replication =
         new_for_client && hidden_lifetime.is_none_or(|l| l == ScopeLifetime::AlwaysPresent);
 
+    if starts_replication && !has_insertions {
+        trace!("writing empty `{entity}` for client `{}`", pass.entity);
+
+        // Force-write new entity even if it doesn't have any components.
+        let entity_range = ctx.serialized.write_cached_entity(entity)?;
+        pass.updates.add_changed_entity(entity_range);
+    }
+
     if starts_replication || has_insertions || has_removals {
         // If there is any insertion, removal, or it's a new entity for a client, include all
         // mutations into update message and bump the last acknowledged tick to keep entity
@@ -1358,14 +1427,6 @@ fn collect_pair(
             pass.entity
         );
         pass.updates.add_mapping(entity, hash);
-    }
-
-    if starts_replication && !has_insertions {
-        trace!("writing empty `{entity}` for client `{}`", pass.entity);
-
-        // Force-write new entity even if it doesn't have any components.
-        let entity_range = ctx.serialized.write_cached_entity(entity)?;
-        pass.updates.add_changed_entity(entity_range);
     }
 
     if needs_pending {
@@ -1563,15 +1624,18 @@ struct DeferredUpdates {
 
 /// Send bookkeeping for a client.
 ///
-/// Dedup state for the send pass and the list of pairs that still have unacknowledged
-/// mutations; kept separate from [`DeferredUpdates`], which buffers messages for clients
-/// outside the pass and has a different lifecycle.
+/// Dedup state for the send pass and the retry list of entities to re-evaluate on the next
+/// pass (unacknowledged mutations and failed pairs); kept separate from [`DeferredUpdates`],
+/// which buffers messages for clients outside the pass and has a different lifecycle.
 #[derive(Component, Default)]
 struct ClientPending {
-    /// Entities with unacknowledged mutations for this client.
+    /// Entities to re-evaluate for this client on the next pass: pairs with unacknowledged
+    /// mutations and pairs whose serialization failed in [`collect_pair`].
     ///
-    /// Re-evaluated each pass: entries that no longer need anything are dropped, and pairs
-    /// that still have unacknowledged changes are pushed again by [`collect_pair`].
+    /// May contain duplicates after an error restore; deduplicated within a pass by
+    /// [`EntityTicks::visited`] and [`Self::planned_unheld`]. Entries that no longer need
+    /// anything are dropped, and pairs with remaining unacknowledged changes are pushed
+    /// again by [`collect_pair`].
     entities: Vec<Entity>,
 
     /// Unheld entities already evaluated this pass.
@@ -1732,5 +1796,917 @@ mod tests {
         let pending = app.world().get::<ClientPending>(client).unwrap();
         assert!(pending.reevaluate_all);
         assert_eq!(pending.entities, vec![entity]);
+    }
+
+    #[test]
+    fn repeated_replicated_insert_leaves_structural_empty() {
+        #[derive(Component)]
+        struct Extra;
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            StatesPlugin,
+            RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+        ))
+        .finish();
+        app.world_mut()
+            .resource_mut::<NextState<ServerState>>()
+            .set(ServerState::Running);
+        app.update();
+
+        let entity = app.world_mut().spawn(Replicated).id();
+        app.update();
+
+        let changes = app.world().resource::<TickChanges>();
+        assert!(changes.structural.is_empty());
+        assert!(changes.new.is_empty());
+
+        app.world_mut().entity_mut(entity).insert(Replicated);
+        let changes = app.world().resource::<TickChanges>();
+        assert!(changes.structural.is_empty());
+        assert!(changes.new.is_empty());
+
+        app.world_mut().entity_mut(entity).insert(Extra);
+        let changes = app.world().resource::<TickChanges>();
+        assert!(changes.structural.contains(&entity));
+    }
+
+    #[cfg(feature = "client")]
+    mod client_tests {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        use serde::{Deserialize, Serialize};
+
+        use super::*;
+        use crate::{
+            shared::{
+                replication::registry::rule_fns::{default_deserialize, default_serialize},
+                server_entity_map::ServerEntityMap,
+            },
+            test_app::{ServerTestAppExt, TestClientEntity},
+        };
+
+        #[derive(Component, Deserialize, Serialize)]
+        struct First(u32);
+
+        #[derive(Component, Deserialize, Serialize)]
+        struct FailOnce {
+            value: u32,
+            #[serde(skip)]
+            fail: Arc<AtomicBool>,
+        }
+
+        #[derive(Component, Deserialize, Serialize)]
+        struct Last(u32);
+
+        #[derive(Component, Deserialize, Serialize)]
+        #[component(immutable)]
+        struct OnceTag;
+
+        #[derive(Resource, Default)]
+        struct InsertCount(usize);
+
+        fn serialize_fail_once(
+            ctx: &mut SerializeCtx,
+            component: &FailOnce,
+            message: &mut Vec<u8>,
+        ) -> Result<()> {
+            if component.fail.load(Ordering::Relaxed) {
+                return Err("injected serialization failure".into());
+            }
+            default_serialize(ctx, component, message)
+        }
+
+        #[test]
+        fn serialization_error_rolls_back_partial_entity_and_recovers() {
+            let mut server_app = App::new();
+            let mut client_app = App::new();
+            server_app.set_error_handler(bevy::ecs::error::ignore);
+            for app in [&mut server_app, &mut client_app] {
+                app.add_plugins((
+                    MinimalPlugins,
+                    StatesPlugin,
+                    RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+                ))
+                .replicate::<First>()
+                .replicate_with(RuleFns::new(serialize_fail_once, default_deserialize))
+                .replicate::<Last>()
+                .finish();
+            }
+
+            server_app.connect_client(&mut client_app);
+            let client = **client_app.world().resource::<TestClientEntity>();
+            let fail = Arc::new(AtomicBool::new(false));
+
+            let other = server_app.world_mut().spawn((Replicated, First(10))).id();
+            server_app.update();
+            server_app.exchange_with_client(&mut client_app);
+            client_app.update();
+            server_app.exchange_with_client(&mut client_app);
+
+            // Phase 1: fail while inserting a multi-component entity. No partial entity may reach
+            // the client, and the next pass recovers the full entity.
+            fail.store(true, Ordering::Relaxed);
+            let target = server_app
+                .world_mut()
+                .spawn((
+                    Replicated,
+                    First(1),
+                    FailOnce {
+                        value: 2,
+                        fail: Arc::clone(&fail),
+                    },
+                    Last(3),
+                ))
+                .id();
+            server_app.update();
+            assert!(
+                server_app
+                    .world()
+                    .get::<ClientPending>(client)
+                    .unwrap()
+                    .entities
+                    .contains(&target)
+            );
+            server_app.exchange_with_client(&mut client_app);
+            client_app.update();
+            assert_eq!(
+                client_app
+                    .world_mut()
+                    .query::<&Remote>()
+                    .iter(client_app.world())
+                    .len(),
+                1,
+                "failed insertion must not replicate a partial entity"
+            );
+
+            fail.store(false, Ordering::Relaxed);
+            server_app.update();
+            server_app.exchange_with_client(&mut client_app);
+            client_app.update();
+            server_app.exchange_with_client(&mut client_app);
+
+            let client_target = *client_app
+                .world()
+                .resource::<ServerEntityMap>()
+                .to_client()
+                .get(&target)
+                .unwrap();
+            let client_other = *client_app
+                .world()
+                .resource::<ServerEntityMap>()
+                .to_client()
+                .get(&other)
+                .unwrap();
+            assert_eq!(client_app.world().get::<First>(client_target).unwrap().0, 1);
+            assert_eq!(
+                client_app
+                    .world()
+                    .get::<FailOnce>(client_target)
+                    .unwrap()
+                    .value,
+                2
+            );
+            assert_eq!(client_app.world().get::<Last>(client_target).unwrap().0, 3);
+
+            // Phase 2: put both entities into `ClientPending::entities` via packet loss, then fail
+            // during mutation serialization. The failing entity must not send partial mutations,
+            // and both pending entries must be preserved for the recovery pass.
+            server_app.world_mut().get_mut::<First>(other).unwrap().0 = 11;
+            server_app
+                .world_mut()
+                .get_mut::<FailOnce>(target)
+                .unwrap()
+                .value = 20;
+            server_app.update();
+            server_app
+                .world_mut()
+                .resource_mut::<ServerMessages>()
+                .drain_sent()
+                .for_each(drop);
+
+            fail.store(true, Ordering::Relaxed);
+            server_app.world_mut().get_mut::<First>(target).unwrap().0 = 100;
+            server_app.world_mut().get_mut::<Last>(target).unwrap().0 = 300;
+            server_app.update();
+
+            let pending = &server_app
+                .world()
+                .get::<ClientPending>(client)
+                .unwrap()
+                .entities;
+            assert!(pending.contains(&target));
+            assert!(pending.contains(&other));
+
+            server_app.exchange_with_client(&mut client_app);
+            client_app.update();
+
+            assert_eq!(client_app.world().get::<First>(client_target).unwrap().0, 1);
+            assert_eq!(
+                client_app
+                    .world()
+                    .get::<FailOnce>(client_target)
+                    .unwrap()
+                    .value,
+                2
+            );
+            assert_eq!(client_app.world().get::<Last>(client_target).unwrap().0, 3);
+
+            fail.store(false, Ordering::Relaxed);
+            server_app.update();
+            server_app.exchange_with_client(&mut client_app);
+            client_app.update();
+
+            assert_eq!(
+                client_app.world().get::<First>(client_target).unwrap().0,
+                100
+            );
+            assert_eq!(
+                client_app
+                    .world()
+                    .get::<FailOnce>(client_target)
+                    .unwrap()
+                    .value,
+                20
+            );
+            assert_eq!(
+                client_app.world().get::<Last>(client_target).unwrap().0,
+                300
+            );
+            assert_eq!(client_app.world().get::<First>(client_other).unwrap().0, 11);
+        }
+
+        #[test]
+        fn new_entity_error_retry_preserves_earlier_holdings() {
+            let mut server_app = App::new();
+            let mut client_a_app = App::new();
+            let mut client_b_app = App::new();
+            server_app.set_error_handler(bevy::ecs::error::ignore);
+            for app in [&mut server_app, &mut client_a_app, &mut client_b_app] {
+                app.add_plugins((
+                    MinimalPlugins,
+                    StatesPlugin,
+                    RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+                ))
+                .replicate_once::<OnceTag>()
+                .replicate::<First>()
+                .replicate_with(RuleFns::new(serialize_fail_once, default_deserialize))
+                .replicate::<Last>()
+                .finish();
+            }
+            for client_app in [&mut client_a_app, &mut client_b_app] {
+                client_app.init_resource::<InsertCount>().add_observer(
+                    |_: On<Insert<OnceTag>>, mut count: ResMut<InsertCount>| {
+                        count.0 += 1;
+                    },
+                );
+            }
+
+            server_app.connect_client(&mut client_a_app);
+            server_app.connect_client(&mut client_b_app);
+            let client_a = **client_a_app.world().resource::<TestClientEntity>();
+            let client_b = **client_b_app.world().resource::<TestClientEntity>();
+
+            // Warm up one pass so `TickChanges::last_tick` is initialized.
+            server_app.update();
+            for client_app in [&mut client_a_app, &mut client_b_app] {
+                server_app.exchange_with_client(client_app);
+                client_app.update();
+                server_app.exchange_with_client(client_app);
+            }
+
+            let initial_a = client_a_app.world_mut().spawn(Signature::from(1)).id();
+            let initial_b = client_b_app.world_mut().spawn(Signature::from(1)).id();
+            let fail = Arc::new(AtomicBool::new(true));
+
+            // Spawn `first` before `second` so its archetype is scanned first.
+            let first = server_app
+                .world_mut()
+                .spawn((Replicated, OnceTag, Signature::from(1)))
+                .id();
+            let second = server_app
+                .world_mut()
+                .spawn((
+                    Replicated,
+                    First(1),
+                    FailOnce {
+                        value: 2,
+                        fail: Arc::clone(&fail),
+                    },
+                    Last(3),
+                ))
+                .id();
+
+            server_app.update();
+            assert_eq!(
+                server_app
+                    .world()
+                    .resource::<EntityHolders>()
+                    .get(first)
+                    .len(),
+                2
+            );
+            assert!(
+                server_app
+                    .world()
+                    .resource::<EntityHolders>()
+                    .get(second)
+                    .is_empty()
+            );
+            for client in [client_a, client_b] {
+                assert_eq!(
+                    server_app
+                        .world()
+                        .get::<Updates>(client)
+                        .unwrap()
+                        .mappings_len(),
+                    1
+                );
+            }
+
+            for (client_app, initial) in [
+                (&mut client_a_app, initial_a),
+                (&mut client_b_app, initial_b),
+            ] {
+                server_app.exchange_with_client(client_app);
+                client_app.update();
+                server_app.exchange_with_client(client_app);
+                assert_eq!(client_app.world().resource::<InsertCount>().0, 1);
+                assert_eq!(
+                    client_app
+                        .world_mut()
+                        .query::<&Remote>()
+                        .iter(client_app.world())
+                        .len(),
+                    1
+                );
+                assert_eq!(
+                    client_app
+                        .world()
+                        .resource::<ServerEntityMap>()
+                        .to_client()
+                        .get(&first),
+                    Some(&initial)
+                );
+                // Fresh signature entity detects any duplicate mapping sent on retry.
+                client_app.world_mut().spawn(Signature::from(1));
+            }
+
+            fail.store(false, Ordering::Relaxed);
+            server_app.update();
+
+            for client in [client_a, client_b] {
+                assert_eq!(
+                    server_app
+                        .world()
+                        .get::<Updates>(client)
+                        .unwrap()
+                        .mappings_len(),
+                    0,
+                    "retry must not resend mapping for already-held first entity"
+                );
+            }
+            assert_eq!(
+                server_app
+                    .world()
+                    .resource::<EntityHolders>()
+                    .get(first)
+                    .len(),
+                2
+            );
+            assert_eq!(
+                server_app
+                    .world()
+                    .resource::<EntityHolders>()
+                    .get(second)
+                    .len(),
+                2
+            );
+
+            for (client_app, initial) in [
+                (&mut client_a_app, initial_a),
+                (&mut client_b_app, initial_b),
+            ] {
+                server_app.exchange_with_client(client_app);
+                client_app.update();
+                assert_eq!(
+                    client_app.world().resource::<InsertCount>().0,
+                    1,
+                    "retry must not re-insert already-held first entity"
+                );
+                assert_eq!(
+                    client_app
+                        .world()
+                        .resource::<ServerEntityMap>()
+                        .to_client()
+                        .get(&first),
+                    Some(&initial)
+                );
+                assert_eq!(
+                    client_app
+                        .world_mut()
+                        .query::<&Remote>()
+                        .iter(client_app.world())
+                        .len(),
+                    2
+                );
+                let client_second = *client_app
+                    .world()
+                    .resource::<ServerEntityMap>()
+                    .to_client()
+                    .get(&second)
+                    .unwrap();
+                assert_eq!(client_app.world().get::<First>(client_second).unwrap().0, 1);
+                assert_eq!(
+                    client_app
+                        .world()
+                        .get::<FailOnce>(client_second)
+                        .unwrap()
+                        .value,
+                    2
+                );
+                assert_eq!(client_app.world().get::<Last>(client_second).unwrap().0, 3);
+            }
+        }
+
+        #[test]
+        fn reevaluate_all_error_restores_pending_and_recovers() {
+            let mut server_app = App::new();
+            let mut client_app = App::new();
+            server_app.set_error_handler(bevy::ecs::error::ignore);
+            for app in [&mut server_app, &mut client_app] {
+                app.add_plugins((
+                    MinimalPlugins,
+                    StatesPlugin,
+                    RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+                ))
+                .replicate::<First>()
+                .replicate_with(RuleFns::new(serialize_fail_once, default_deserialize))
+                .replicate::<Last>()
+                .finish();
+            }
+
+            server_app.connect_client(&mut client_app);
+            let client = **client_app.world().resource::<TestClientEntity>();
+            let fail = Arc::new(AtomicBool::new(false));
+
+            // Spawn `failing` before `pending_entity` so `reevaluate_all` visits `failing` first.
+            let failing = server_app
+                .world_mut()
+                .spawn((
+                    Replicated,
+                    First(1),
+                    FailOnce {
+                        value: 2,
+                        fail: Arc::clone(&fail),
+                    },
+                    Last(3),
+                ))
+                .id();
+            let pending_entity = server_app.world_mut().spawn((Replicated, First(10))).id();
+            server_app.update();
+            server_app.exchange_with_client(&mut client_app);
+            client_app.update();
+            server_app.exchange_with_client(&mut client_app);
+
+            // Put `pending_entity` in `ClientPending::entities` via unacknowledged mutation.
+            server_app
+                .world_mut()
+                .get_mut::<First>(pending_entity)
+                .unwrap()
+                .0 = 11;
+            server_app.update();
+            server_app
+                .world_mut()
+                .resource_mut::<ServerMessages>()
+                .drain_sent()
+                .for_each(drop);
+            assert!(
+                server_app
+                    .world()
+                    .get::<ClientPending>(client)
+                    .unwrap()
+                    .entities
+                    .contains(&pending_entity)
+            );
+
+            // While disabled, mutate `failing` and spawn `after_failing` (which leaves `TickChanges::new`
+            // on the update while the client is disabled, making it reachable only via `reevaluate_all`).
+            server_app.world_mut().entity_mut(client).insert(Disabled);
+            server_app.world_mut().get_mut::<First>(failing).unwrap().0 = 100;
+            server_app
+                .world_mut()
+                .get_mut::<FailOnce>(failing)
+                .unwrap()
+                .value = 20;
+            server_app.world_mut().get_mut::<Last>(failing).unwrap().0 = 300;
+            let after_failing = server_app.world_mut().spawn((Replicated, Last(99))).id();
+            server_app.update();
+
+            fail.store(true, Ordering::Relaxed);
+            server_app
+                .world_mut()
+                .entity_mut(client)
+                .remove::<Disabled>();
+            server_app.update();
+
+            let pending = server_app.world().get::<ClientPending>(client).unwrap();
+            assert!(pending.reevaluate_all);
+            assert!(pending.entities.contains(&pending_entity));
+            assert!(pending.entities.contains(&failing));
+
+            server_app.exchange_with_client(&mut client_app);
+            client_app.update();
+            let client_failing = *client_app
+                .world()
+                .resource::<ServerEntityMap>()
+                .to_client()
+                .get(&failing)
+                .unwrap();
+            let client_pending = *client_app
+                .world()
+                .resource::<ServerEntityMap>()
+                .to_client()
+                .get(&pending_entity)
+                .unwrap();
+            assert_eq!(
+                client_app.world().get::<First>(client_failing).unwrap().0,
+                1
+            );
+            assert_eq!(
+                client_app
+                    .world()
+                    .get::<FailOnce>(client_failing)
+                    .unwrap()
+                    .value,
+                2
+            );
+            assert_eq!(client_app.world().get::<Last>(client_failing).unwrap().0, 3);
+            assert_eq!(
+                client_app.world().get::<First>(client_pending).unwrap().0,
+                10
+            );
+            assert_eq!(
+                client_app
+                    .world_mut()
+                    .query::<&Remote>()
+                    .iter(client_app.world())
+                    .len(),
+                2
+            );
+
+            fail.store(false, Ordering::Relaxed);
+            server_app.update();
+            assert!(
+                !server_app
+                    .world()
+                    .get::<ClientPending>(client)
+                    .unwrap()
+                    .reevaluate_all
+            );
+            server_app.exchange_with_client(&mut client_app);
+            client_app.update();
+
+            let client_after = *client_app
+                .world()
+                .resource::<ServerEntityMap>()
+                .to_client()
+                .get(&after_failing)
+                .unwrap();
+            assert_eq!(
+                client_app.world().get::<First>(client_failing).unwrap().0,
+                100
+            );
+            assert_eq!(
+                client_app
+                    .world()
+                    .get::<FailOnce>(client_failing)
+                    .unwrap()
+                    .value,
+                20
+            );
+            assert_eq!(
+                client_app.world().get::<Last>(client_failing).unwrap().0,
+                300
+            );
+            assert_eq!(
+                client_app.world().get::<First>(client_pending).unwrap().0,
+                11
+            );
+            assert_eq!(client_app.world().get::<Last>(client_after).unwrap().0, 99);
+            assert_eq!(
+                client_app
+                    .world_mut()
+                    .query::<&Remote>()
+                    .iter(client_app.world())
+                    .len(),
+                3
+            );
+        }
+
+        #[test]
+        fn visibility_changed_error_restores_remaining_and_recovers() {
+            let mut server_app = App::new();
+            let mut client_app = App::new();
+            server_app.set_error_handler(bevy::ecs::error::ignore);
+            for app in [&mut server_app, &mut client_app] {
+                app.add_plugins((
+                    MinimalPlugins,
+                    StatesPlugin,
+                    RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+                ))
+                .replicate::<First>()
+                .replicate_with(RuleFns::new(serialize_fail_once, default_deserialize))
+                .replicate::<Last>()
+                .finish();
+            }
+            let bit = server_app.world_mut().resource_scope(
+                |world, mut filter_registry: Mut<FilterRegistry>| {
+                    world.resource_scope(|world, mut registry: Mut<ReplicationRegistry>| {
+                        filter_registry.register_scope::<Entity>(
+                            world,
+                            &mut registry,
+                            ScopeLifetime::WhileVisible,
+                        )
+                    })
+                },
+            );
+
+            server_app.connect_client(&mut client_app);
+            let client = **client_app.world().resource::<TestClientEntity>();
+            let fail = Arc::new(AtomicBool::new(false));
+
+            let pending_entity = server_app.world_mut().spawn((Replicated, First(10))).id();
+            let vis_a = server_app
+                .world_mut()
+                .spawn((
+                    Replicated,
+                    First(1),
+                    FailOnce {
+                        value: 2,
+                        fail: Arc::clone(&fail),
+                    },
+                    Last(3),
+                ))
+                .id();
+            let vis_b = server_app
+                .world_mut()
+                .spawn((
+                    Replicated,
+                    First(4),
+                    FailOnce {
+                        value: 5,
+                        fail: Arc::clone(&fail),
+                    },
+                    Last(6),
+                ))
+                .id();
+
+            {
+                let mut visibility = server_app
+                    .world_mut()
+                    .get_mut::<ClientVisibility>(client)
+                    .unwrap();
+                visibility.set(vis_a, bit, false);
+                visibility.set(vis_b, bit, false);
+            }
+            server_app.update();
+            server_app.exchange_with_client(&mut client_app);
+            client_app.update();
+            server_app.exchange_with_client(&mut client_app);
+            assert_eq!(
+                client_app
+                    .world_mut()
+                    .query::<&Remote>()
+                    .iter(client_app.world())
+                    .len(),
+                1
+            );
+
+            // Put `pending_entity` in `ClientPending::entities` via unacknowledged mutation.
+            server_app
+                .world_mut()
+                .get_mut::<First>(pending_entity)
+                .unwrap()
+                .0 = 11;
+            server_app.update();
+            server_app
+                .world_mut()
+                .resource_mut::<ServerMessages>()
+                .drain_sent()
+                .for_each(drop);
+            assert!(
+                server_app
+                    .world()
+                    .get::<ClientPending>(client)
+                    .unwrap()
+                    .entities
+                    .contains(&pending_entity)
+            );
+
+            // Regaining visibility on both `vis_a` and `vis_b` fails on the first visited entry
+            // and must restore the unvisited remainder of `visibility.changed` plus `pending`.
+            fail.store(true, Ordering::Relaxed);
+            {
+                let mut visibility = server_app
+                    .world_mut()
+                    .get_mut::<ClientVisibility>(client)
+                    .unwrap();
+                visibility.set(vis_a, bit, true);
+                visibility.set(vis_b, bit, true);
+            }
+            server_app.update();
+
+            let visibility = server_app.world().get::<ClientVisibility>(client).unwrap();
+            assert!(visibility.changed.contains(&vis_a));
+            assert!(visibility.changed.contains(&vis_b));
+            assert!(
+                server_app
+                    .world()
+                    .get::<ClientPending>(client)
+                    .unwrap()
+                    .entities
+                    .contains(&pending_entity)
+            );
+
+            server_app.exchange_with_client(&mut client_app);
+            client_app.update();
+            let client_pending = *client_app
+                .world()
+                .resource::<ServerEntityMap>()
+                .to_client()
+                .get(&pending_entity)
+                .unwrap();
+            assert_eq!(
+                client_app.world().get::<First>(client_pending).unwrap().0,
+                10
+            );
+            assert_eq!(
+                client_app
+                    .world_mut()
+                    .query::<&Remote>()
+                    .iter(client_app.world())
+                    .len(),
+                1
+            );
+
+            fail.store(false, Ordering::Relaxed);
+            server_app.update();
+            assert!(
+                server_app
+                    .world()
+                    .get::<ClientVisibility>(client)
+                    .unwrap()
+                    .changed
+                    .is_empty()
+            );
+
+            server_app.exchange_with_client(&mut client_app);
+            client_app.update();
+            let entity_map = client_app.world().resource::<ServerEntityMap>().to_client();
+            let client_vis_a = *entity_map.get(&vis_a).unwrap();
+            let client_vis_b = *entity_map.get(&vis_b).unwrap();
+            assert_eq!(client_app.world().get::<First>(client_vis_a).unwrap().0, 1);
+            assert_eq!(
+                client_app
+                    .world()
+                    .get::<FailOnce>(client_vis_a)
+                    .unwrap()
+                    .value,
+                2
+            );
+            assert_eq!(client_app.world().get::<Last>(client_vis_a).unwrap().0, 3);
+            assert_eq!(client_app.world().get::<First>(client_vis_b).unwrap().0, 4);
+            assert_eq!(
+                client_app
+                    .world()
+                    .get::<FailOnce>(client_vis_b)
+                    .unwrap()
+                    .value,
+                5
+            );
+            assert_eq!(client_app.world().get::<Last>(client_vis_b).unwrap().0, 6);
+            assert_eq!(
+                client_app.world().get::<First>(client_pending).unwrap().0,
+                11
+            );
+            assert_eq!(
+                client_app
+                    .world_mut()
+                    .query::<&Remote>()
+                    .iter(client_app.world())
+                    .len(),
+                3
+            );
+        }
+
+        #[test]
+        fn holders_source_error_pushes_pending_and_recovers() {
+            let mut server_app = App::new();
+            let mut client_app = App::new();
+            server_app.set_error_handler(bevy::ecs::error::ignore);
+            for app in [&mut server_app, &mut client_app] {
+                app.add_plugins((
+                    MinimalPlugins,
+                    StatesPlugin,
+                    RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+                ))
+                .replicate::<First>()
+                .replicate_with(RuleFns::new(serialize_fail_once, default_deserialize))
+                .replicate::<Last>()
+                .finish();
+            }
+
+            server_app.connect_client(&mut client_app);
+            let client = **client_app.world().resource::<TestClientEntity>();
+            let fail = Arc::new(AtomicBool::new(false));
+
+            let target = server_app
+                .world_mut()
+                .spawn((
+                    Replicated,
+                    First(1),
+                    FailOnce {
+                        value: 2,
+                        fail: Arc::clone(&fail),
+                    },
+                    Last(3),
+                ))
+                .id();
+            server_app.update();
+            server_app.exchange_with_client(&mut client_app);
+            client_app.update();
+            server_app.exchange_with_client(&mut client_app);
+
+            assert!(
+                server_app
+                    .world()
+                    .get::<ClientPending>(client)
+                    .unwrap()
+                    .entities
+                    .is_empty()
+            );
+            let client_target = *client_app
+                .world()
+                .resource::<ServerEntityMap>()
+                .to_client()
+                .get(&target)
+                .unwrap();
+
+            // Fail inside the per-entity holders loop while `ClientPending::entities` is empty.
+            fail.store(true, Ordering::Relaxed);
+            server_app.world_mut().get_mut::<First>(target).unwrap().0 = 100;
+            server_app
+                .world_mut()
+                .get_mut::<FailOnce>(target)
+                .unwrap()
+                .value = 20;
+            server_app.world_mut().get_mut::<Last>(target).unwrap().0 = 300;
+            server_app.update();
+
+            assert!(
+                server_app
+                    .world()
+                    .get::<ClientPending>(client)
+                    .unwrap()
+                    .entities
+                    .contains(&target)
+            );
+            server_app.exchange_with_client(&mut client_app);
+            client_app.update();
+            assert_eq!(client_app.world().get::<First>(client_target).unwrap().0, 1);
+            assert_eq!(
+                client_app
+                    .world()
+                    .get::<FailOnce>(client_target)
+                    .unwrap()
+                    .value,
+                2
+            );
+            assert_eq!(client_app.world().get::<Last>(client_target).unwrap().0, 3);
+
+            fail.store(false, Ordering::Relaxed);
+            server_app.update();
+            server_app.exchange_with_client(&mut client_app);
+            client_app.update();
+            assert_eq!(
+                client_app.world().get::<First>(client_target).unwrap().0,
+                100
+            );
+            assert_eq!(
+                client_app
+                    .world()
+                    .get::<FailOnce>(client_target)
+                    .unwrap()
+                    .value,
+                20
+            );
+            assert_eq!(
+                client_app.world().get::<Last>(client_target).unwrap().0,
+                300
+            );
+        }
     }
 }
