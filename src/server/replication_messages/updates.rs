@@ -2,6 +2,7 @@ use core::{mem, ops::Range};
 
 use bevy::prelude::*;
 use postcard::experimental::serialized_size;
+use smallvec::SmallVec;
 
 use super::{entity_ranges::EntityRanges, mutations::Mutations, serialized_data::SerializedData};
 use crate::{
@@ -13,47 +14,34 @@ use crate::{
         replication::{
             client_ticks::DiffCursors,
             message_flags::UpdateFlags,
-            registry::{ComponentIndex, component_mask::ComponentMask},
+            registry::{ComponentIndex, FnsId, component_mask::ComponentMask},
         },
     },
 };
 
 /// Entity updates for the current tick.
 ///
-/// The data is serialized manually and stored in the form of ranges
-/// from [`SerializedData`].
+/// Mappings, despawns, and removals are stored as references and resolved to byte ranges
+/// from [`SerializedData`] when packing. Component changes are stored in the form of
+/// ranges from [`SerializedData`].
 ///
 /// Can be packed into a message using [`Self::send`].
 #[derive(Component, Default)]
 pub(crate) struct Updates {
     /// Entity mappings for newly visible server entities and their hashes calculated from the [`Signature`] component.
     ///
-    /// Since clients may see different entities, it's serialized as multiple chunks of mappings.
-    ///
     /// Mappings should be processed first, so all referenced entities after it will behave correctly.
-    mappings: Vec<Range<usize>>,
-
-    /// Number of entity mappings.
-    ///
-    /// May not be equal to the length of [`Self::mappings`] since adjacent ranges are merged together.
-    mappings_len: usize,
+    mappings: Vec<(Entity, u64)>,
 
     /// Despawns that happened in this tick.
     ///
-    /// Since clients may see different entities, it's serialized as multiple chunks of entities.
-    /// I.e. serialized server despawns may have holes for clients due to visibility differences.
-    despawns: Vec<Range<usize>>,
-
-    /// Number of depspawned entities.
-    ///
-    /// May not be equal to the length of [`Self::despawns`] since adjacent ranges are merged together.
-    despawns_len: usize,
+    /// Since clients may see different entities, despawns are collected per client.
+    despawns: Vec<Entity>,
 
     /// Component removals that happened in this tick.
     ///
-    /// Serialized as a list of pairs of entity chunk and a multiple chunks with
-    /// [`FnsId`](crate::shared::replication::registry::FnsId).
-    removals: Vec<EntityRanges>,
+    /// Stored as an entity reference and a list of [`FnsId`] references.
+    removals: Vec<EntityRemovals>,
 
     /// Indicates that an entity has been written since the
     /// last call of [`Self::start_entity_removals`].
@@ -84,36 +72,20 @@ impl Updates {
     /// Returns the number of entity mappings added since the last clear.
     #[cfg(test)]
     pub(crate) fn mappings_len(&self) -> usize {
-        self.mappings_len
+        self.mappings.len()
     }
 
-    pub(crate) fn add_mapping(&mut self, mappings: Range<usize>) {
-        self.mappings_len += 1;
-        if let Some(last) = self.mappings.last_mut() {
-            // Append to previous range if possible.
-            if last.end == mappings.start {
-                last.end = mappings.end;
-                return;
-            }
-        }
-        self.mappings.push(mappings);
+    pub(crate) fn add_mapping(&mut self, entity: Entity, hash: u64) {
+        self.mappings.push((entity, hash));
     }
 
-    pub(crate) fn add_despawn(&mut self, entity: Range<usize>) {
-        self.despawns_len += 1;
-        if let Some(last) = self.despawns.last_mut() {
-            // Append to previous range if possible.
-            if last.end == entity.start {
-                last.end = entity.end;
-                return;
-            }
-        }
+    pub(crate) fn add_despawn(&mut self, entity: Entity) {
         self.despawns.push(entity);
     }
 
-    /// Updates internal state to start writing removed components for an entity.
+    /// Updates internal state to start collecting removed components for an entity.
     ///
-    /// Entities and their removals are written lazily during the iteration.
+    /// Entities and their removals are recorded lazily during iteration.
     /// See [`Self::add_removals_entity`] and [`Self::add_removal`].
     pub(crate) fn start_entity_removals(&mut self) {
         self.removals_entity_added = false;
@@ -125,24 +97,24 @@ impl Updates {
         self.removals_entity_added
     }
 
-    /// Adds an entity chunk for removals.
-    pub(crate) fn add_removals_entity(&mut self, entity: Range<usize>) {
-        self.removals.push(EntityRanges {
+    /// Adds an entity reference for removals.
+    pub(crate) fn add_removals_entity(&mut self, entity: Entity) {
+        self.removals.push(EntityRemovals {
             entity,
-            data: Default::default(),
+            fns_ids: Default::default(),
         });
         self.removals_entity_added = true;
     }
 
-    /// Adds a chunk with removal to the last added entity from [`Self::add_removals_entity`].
-    pub(crate) fn add_removal(&mut self, fns_id: Range<usize>) {
+    /// Adds a removal reference to the last added entity from [`Self::add_removals_entity`].
+    pub(crate) fn add_removal(&mut self, fns_id: FnsId) {
         debug_assert!(self.removals_entity_added);
         let removals = self
             .removals
             .last_mut()
             .expect("entity should be written before adding removals");
 
-        removals.add_data(fns_id);
+        removals.fns_ids.push(fns_id);
     }
 
     /// Updates internal state to start writing changed components for an entity.
@@ -230,6 +202,24 @@ impl Updates {
             && self.mappings.is_empty()
     }
 
+    /// Serializes shared mappings, despawns, and removals referenced by this client's updates.
+    pub(crate) fn serialize(&self, serialized: &mut SerializedData) -> Result<()> {
+        for &(entity, hash) in &self.mappings {
+            serialized.write_cached_mapping(entity, hash)?;
+        }
+        for &entity in &self.despawns {
+            serialized.write_cached_entity(entity)?;
+        }
+        for removals in &self.removals {
+            serialized.write_cached_entity(removals.entity)?;
+            for &fns_id in &removals.fns_ids {
+                serialized.write_cached_fns_id(fns_id)?;
+            }
+        }
+
+        Ok(())
+    }
+
     /// Packs updates into a message.
     ///
     /// Contains tick, mappings, insertions, removals, and despawns that
@@ -267,15 +257,23 @@ impl Updates {
                 }
                 UpdateFlags::MAPPINGS => {
                     if flag != last_flag {
-                        message_size += serialized_size(&self.mappings_len)?;
+                        message_size += serialized_size(&self.mappings.len())?;
                     }
-                    message_size += self.mappings.iter().map(Range::len).sum::<usize>();
+                    message_size += self
+                        .mappings
+                        .iter()
+                        .map(|&(entity, _)| serialized.mapping_range(entity).len())
+                        .sum::<usize>();
                 }
                 UpdateFlags::DESPAWNS => {
                     if flag != last_flag {
-                        message_size += serialized_size(&self.despawns_len)?;
+                        message_size += serialized_size(&self.despawns.len())?;
                     }
-                    message_size += self.despawns.iter().map(Range::len).sum::<usize>();
+                    message_size += self
+                        .despawns
+                        .iter()
+                        .map(|&entity| serialized.entity_range(entity).len())
+                        .sum::<usize>();
                 }
                 UpdateFlags::REMOVALS => {
                     if flag != last_flag {
@@ -284,7 +282,7 @@ impl Updates {
                     message_size += self
                         .removals
                         .iter()
-                        .map(EntityRanges::size)
+                        .map(|removals| removals.size(serialized))
                         .sum::<Result<usize>>()?;
                 }
                 UpdateFlags::CHANGES => {
@@ -310,18 +308,18 @@ impl Updates {
                 }
                 UpdateFlags::MAPPINGS => {
                     if flag != last_flag {
-                        postcard_utils::to_extend_mut(&self.mappings_len, &mut message)?;
+                        postcard_utils::to_extend_mut(&self.mappings.len(), &mut message)?;
                     }
-                    for range in &self.mappings {
-                        message.extend_from_slice(&serialized[range.clone()]);
+                    for &(entity, _) in &self.mappings {
+                        message.extend_from_slice(&serialized[serialized.mapping_range(entity)]);
                     }
                 }
                 UpdateFlags::DESPAWNS => {
                     if flag != last_flag {
-                        postcard_utils::to_extend_mut(&self.despawns_len, &mut message)?;
+                        postcard_utils::to_extend_mut(&self.despawns.len(), &mut message)?;
                     }
-                    for range in &self.despawns {
-                        message.extend_from_slice(&serialized[range.clone()]);
+                    for &entity in &self.despawns {
+                        message.extend_from_slice(&serialized[serialized.entity_range(entity)]);
                     }
                 }
                 UpdateFlags::REMOVALS => {
@@ -329,10 +327,15 @@ impl Updates {
                         postcard_utils::to_extend_mut(&self.removals.len(), &mut message)?;
                     }
                     for removals in &self.removals {
-                        message.extend_from_slice(&serialized[removals.entity.clone()]);
-                        postcard_utils::to_extend_mut(&removals.data_size(), &mut message)?;
-                        for fns_id in &removals.data {
-                            message.extend_from_slice(&serialized[fns_id.clone()]);
+                        message.extend_from_slice(
+                            &serialized[serialized.entity_range(removals.entity)],
+                        );
+                        postcard_utils::to_extend_mut(
+                            &removals.data_size(serialized),
+                            &mut message,
+                        )?;
+                        for &fns_id in &removals.fns_ids {
+                            message.extend_from_slice(&serialized[serialized.fns_id_range(fns_id)]);
                         }
                     }
                 }
@@ -383,11 +386,156 @@ impl Updates {
     ///
     /// Keeps allocated memory for reuse.
     pub(crate) fn clear(&mut self) {
-        self.mappings = Default::default();
-        self.mappings_len = 0;
+        self.mappings.clear();
         self.despawns.clear();
-        self.despawns_len = 0;
         self.changes.clear();
         self.removals.clear();
+    }
+}
+
+/// Component removals for an entity, stored as references until serialization.
+struct EntityRemovals {
+    entity: Entity,
+    // Entities usually don't have a lot of removed components at the same time.
+    fns_ids: SmallVec<[FnsId; 4]>,
+}
+
+impl EntityRemovals {
+    fn size(&self, serialized: &SerializedData) -> Result<usize> {
+        let data_size = self.data_size(serialized);
+        let len_size = serialized_size(&data_size)?;
+        Ok(serialized.entity_range(self.entity).len() + len_size + data_size)
+    }
+
+    fn data_size(&self, serialized: &SerializedData) -> usize {
+        self.fns_ids
+            .iter()
+            .map(|&fns_id| serialized.fns_id_range(fns_id).len())
+            .sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::{Deserialize, Serialize};
+
+    use super::*;
+    use crate::shared::replication::registry::ReplicationRegistry;
+
+    #[derive(Component, Deserialize, Serialize)]
+    struct Dummy;
+
+    fn test_fns_id() -> FnsId {
+        let mut world = World::new();
+        let mut registry = ReplicationRegistry::default();
+        registry
+            .register_rule_fns(&mut world, RuleFns::<Dummy>::default())
+            .1
+    }
+
+    fn test_entity(index: u32) -> Entity {
+        Entity::from_raw_u32(index).unwrap()
+    }
+
+    #[test]
+    fn shared_values_serialized_once() {
+        let fns_id = test_fns_id();
+        let mapped = test_entity(1);
+        let despawned = test_entity(2);
+        let removed = test_entity(3);
+        let client_a = test_entity(10);
+        let client_b = test_entity(11);
+
+        let mut updates_a = Updates::default();
+        let mut updates_b = Updates::default();
+        for updates in [&mut updates_a, &mut updates_b] {
+            updates.add_mapping(mapped, 0x1234_5678_9abc_def0);
+            updates.add_despawn(despawned);
+            updates.start_entity_removals();
+            updates.add_removals_entity(removed);
+            updates.add_removal(fns_id);
+        }
+
+        let mut serialized = SerializedData::default();
+        let tick_range = serialized.write_cached_tick(RepliconTick::new(1)).unwrap();
+        updates_a.serialize(&mut serialized).unwrap();
+        let after_first = serialized.len();
+        assert!(after_first > tick_range.end);
+
+        updates_b.serialize(&mut serialized).unwrap();
+        assert_eq!(serialized.len(), after_first);
+
+        let mut messages = ServerMessages::default();
+        let userdata = ReplicationUserdata::default();
+        updates_a
+            .send(
+                &mut messages,
+                client_a,
+                &serialized,
+                &userdata,
+                tick_range.clone(),
+            )
+            .unwrap();
+        updates_b
+            .send(&mut messages, client_b, &serialized, &userdata, tick_range)
+            .unwrap();
+
+        let sent: Vec<_> = messages.drain_sent().collect();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].1, usize::from(ServerChannel::Updates));
+        assert_eq!(sent[1].1, usize::from(ServerChannel::Updates));
+        assert_eq!(sent[0].2, sent[1].2);
+    }
+
+    #[test]
+    fn pack_combinations_match_precalculated_size() {
+        let fns_id = test_fns_id();
+        let e1 = test_entity(1);
+        let e2 = test_entity(2);
+        let e3 = test_entity(3);
+        let client = test_entity(10);
+
+        let mut mappings_only = Updates::default();
+        mappings_only.add_mapping(e1, 42);
+
+        let mut despawns_only = Updates::default();
+        despawns_only.add_despawn(e2);
+
+        let mut removals_only = Updates::default();
+        removals_only.start_entity_removals();
+        removals_only.add_removals_entity(e3);
+        removals_only.add_removal(fns_id);
+
+        let mut all = Updates::default();
+        all.add_mapping(e1, 42);
+        all.add_despawn(e2);
+        all.start_entity_removals();
+        all.add_removals_entity(e3);
+        all.add_removal(fns_id);
+
+        let mut serialized = SerializedData::default();
+        let tick_range = serialized.write_cached_tick(RepliconTick::new(7)).unwrap();
+        all.serialize(&mut serialized).unwrap();
+
+        let mut messages = ServerMessages::default();
+        let userdata = ReplicationUserdata::default();
+        for updates in [&mappings_only, &despawns_only, &removals_only, &all] {
+            updates
+                .send(
+                    &mut messages,
+                    client,
+                    &serialized,
+                    &userdata,
+                    tick_range.clone(),
+                )
+                .unwrap();
+        }
+
+        let sent: Vec<_> = messages.drain_sent().collect();
+        assert_eq!(sent.len(), 4);
+        for (_, channel, payload) in sent {
+            assert_eq!(channel, usize::from(ServerChannel::Updates));
+            assert!(!payload.is_empty());
+        }
     }
 }

@@ -206,6 +206,7 @@ impl Plugin for ServerPlugin {
                     collect_despawns,
                     collect_removals,
                     collect_changes,
+                    serialize_shared,
                     send_messages,
                 )
                     .chain()
@@ -534,7 +535,6 @@ fn prepare_messages(
 /// Collect entity despawns from this tick into update messages.
 fn collect_despawns(
     registry: Res<FilterRegistry>,
-    mut serialized: ResMut<SerializedData>,
     mut despawn_buffer: ResMut<DespawnBuffer>,
     slots: Res<ClientSlots>,
     mut holders: ResMut<EntityHolders>,
@@ -551,15 +551,14 @@ fn collect_despawns(
         &ClientIndex,
     )>,
     mut ops: OpsParam,
-) -> Result<()> {
+) {
     for (client, mut message, .., visibility, mut deferred, disabled, _) in &mut clients {
         if disabled || visibility.is_none() {
             continue;
         }
         for entity in deferred.despawns.drain(..) {
             trace!("writing deferred despawn for `{entity}` for client `{client}`");
-            let entity_range = serialized.write_cached_entity(entity)?;
-            message.add_despawn(entity_range);
+            message.add_despawn(entity);
         }
     }
 
@@ -599,8 +598,7 @@ fn collect_despawns(
                     deferred.despawns.push(entity);
                 } else {
                     trace!("writing despawn for `{entity}` for client `{client}`");
-                    let entity_range = serialized.write_cached_entity(entity)?;
-                    message.add_despawn(entity_range);
+                    message.add_despawn(entity);
                 }
             }
             if let Some(mut visibility) = visibility {
@@ -637,14 +635,11 @@ fn collect_despawns(
             ops.record(ReplicationOp::ClientTicksLookup, 1);
             if holders.release(&mut ticks, index, entity).is_some() {
                 trace!("writing visibility lost for `{entity}` for client `{client}`");
-                let entity_range = serialized.write_cached_entity(entity)?;
-                message.add_despawn(entity_range);
+                message.add_despawn(entity);
             }
             priority.remove(&entity);
         }
     }
-
-    Ok(())
 }
 
 /// Collects component removals from this tick into update messages.
@@ -659,7 +654,6 @@ fn collect_removals(
     registry: Res<ReplicationRegistry>,
     filter_registry: Res<FilterRegistry>,
     mut replicated_archetypes: ResMut<ReplicatedArchetypes>,
-    mut serialized: ResMut<SerializedData>,
     slots: Res<ClientSlots>,
     holders: Res<EntityHolders>,
     mut lost_buffer: Local<Vec<ComponentIndex>>,
@@ -672,7 +666,7 @@ fn collect_removals(
         Has<Disabled>,
     )>,
     mut ops: OpsParam,
-) -> Result<()> {
+) {
     replicated_archetypes.update(archetypes, &rules, &receive_markers);
 
     for (client, mut message, ticks, visibility, mut deferred, disabled) in &mut clients {
@@ -687,14 +681,12 @@ fn collect_removals(
                 continue;
             }
             message.start_entity_removals();
-            let entity_range = serialized.write_cached_entity(entity)?;
-            message.add_removals_entity(entity_range);
+            message.add_removals_entity(entity);
             for fns_id in fns_ids {
                 trace!(
                     "writing deferred `{fns_id:?}` removal for `{entity}` for client `{client}`"
                 );
-                let fns_id_range = serialized.write_cached_fns_id(fns_id)?;
-                message.add_removal(fns_id_range);
+                message.add_removal(fns_id);
             }
         }
     }
@@ -743,11 +735,9 @@ fn collect_removals(
                 } else {
                     trace!("writing `{fns_id:?}` removal for `{entity}` for client `{client}`");
                     if !message.removals_entity_added() {
-                        let entity_range = serialized.write_cached_entity(entity)?;
-                        message.add_removals_entity(entity_range);
+                        message.add_removals_entity(entity);
                     }
-                    let fns_id_range = serialized.write_cached_fns_id(fns_id)?;
-                    message.add_removal(fns_id_range);
+                    message.add_removal(fns_id);
                 }
                 entity_ticks.remove_component(component_index);
             }
@@ -787,7 +777,7 @@ fn collect_removals(
             message.start_entity_removals();
 
             // Writes a removal for a lost component and drops it from the client's ticks.
-            let mut write_lost = |component_index, entity_ticks: &mut EntityTicks| -> Result<()> {
+            let mut write_lost = |component_index, entity_ticks: &mut EntityTicks| {
                 let &(id, _) = registry.get_by_index(component_index).unwrap_or_else(|| {
                     panic!("`{component_index:?}` should've been registered to be marked as lost")
                 });
@@ -800,14 +790,10 @@ fn collect_removals(
                     rule.fns_id
                 );
                 if !message.removals_entity_added() {
-                    let entity_range = serialized.write_cached_entity(entity)?;
-                    message.add_removals_entity(entity_range);
+                    message.add_removals_entity(entity);
                 }
-                let fns_id_range = serialized.write_cached_fns_id(rule.fns_id)?;
-                message.add_removal(fns_id_range);
+                message.add_removal(rule.fns_id);
                 entity_ticks.remove_component(component_index);
-
-                Ok(())
             };
 
             for scope in filter_mask.scopes(&filter_registry, ScopeLifetime::WhileVisible) {
@@ -818,7 +804,7 @@ fn collect_removals(
                     VisibilityScope::Components(mask) => {
                         for component_index in mask.iter() {
                             if entity_ticks.components.contains(component_index) {
-                                write_lost(component_index, entity_ticks)?;
+                                write_lost(component_index, entity_ticks);
                             }
                         }
                     }
@@ -831,15 +817,13 @@ fn collect_removals(
                                 .filter(|&component_index| !mask.contains(component_index)),
                         );
                         for component_index in lost_buffer.drain(..) {
-                            write_lost(component_index, entity_ticks)?;
+                            write_lost(component_index, entity_ticks);
                         }
                     }
                 }
             }
         }
     }
-
-    Ok(())
 }
 
 /// Collects component changes from this tick into update and mutate messages since the last entity tick.
@@ -1370,8 +1354,7 @@ fn collect_pair(
             "writing mapping `{entity}` to 0x{hash:016x} for client `{}`",
             pass.entity
         );
-        let mapping_range = ctx.serialized.write_cached_mapping(entity, hash)?;
-        pass.updates.add_mapping(mapping_range);
+        pass.updates.add_mapping(entity, hash);
     }
 
     if starts_replication && !has_insertions {
@@ -1421,6 +1404,20 @@ fn update_ticks(
     }
 }
 
+/// Serializes shared values referenced by collected replication messages into [`SerializedData`].
+fn serialize_shared(
+    server_tick: Res<ServerTick>,
+    mut serialized: ResMut<SerializedData>,
+    clients: Query<&Updates>,
+) -> Result<()> {
+    serialized.write_cached_tick(**server_tick)?;
+    for updates in &clients {
+        updates.serialize(&mut serialized)?;
+    }
+
+    Ok(())
+}
+
 /// Sends previously constructed [`Updates`] and [`Mutations`].
 fn send_messages(
     mut split_buffer: Local<Vec<MutationsSplit>>,
@@ -1432,29 +1429,28 @@ fn send_messages(
     mut messages: ResMut<ServerMessages>,
     mut clients: Query<(
         Entity,
-        &mut Updates,
+        &Updates,
         &mut Mutations,
         &ConnectedClient,
         &mut ClientTicks,
     )>,
 ) -> Result<()> {
+    let server_tick_range = serialized.tick_range(**server_tick);
+
     for (client, updates, mut mutations, connected, mut ticks) in &mut clients {
         if !updates.is_empty() {
             ticks.update_tick = **server_tick;
-            let server_tick_range = serialized.write_cached_tick(**server_tick)?;
 
             updates.send(
                 &mut messages,
                 client,
                 &serialized,
                 &userdata,
-                server_tick_range,
+                server_tick_range.clone(),
             )?;
         }
 
         if !mutations.is_empty() || **track_mutate_messages {
-            let server_tick_range = serialized.write_cached_tick(**server_tick)?;
-
             mutations.send(
                 &mut messages,
                 client,
@@ -1463,7 +1459,7 @@ fn send_messages(
                 &serialized,
                 **track_mutate_messages,
                 &userdata,
-                server_tick_range,
+                server_tick_range.clone(),
                 **server_tick,
                 time.elapsed(),
                 connected.max_size,

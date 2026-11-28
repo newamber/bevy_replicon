@@ -17,9 +17,10 @@ use crate::{
 /// serialized data.
 ///
 /// Values that several messages may share are memoized per send pass in the
-/// `cached_*` maps, so the same value is serialized only once per pass no matter
-/// which collection system or candidate source writes it first. [`Self::clear`]
-/// empties the buffer and all memo maps.
+/// `cached_*` maps, so the same value is serialized only once per pass, whichever
+/// system writes it first. Packing reads the memoized byte ranges back out
+/// through `*_range` lookups. [`Self::clear`] empties the buffer and all memo
+/// maps.
 ///
 /// See [`Updates`](super::updates::Updates) and
 /// [`Mutations`](super::mutations::Mutations).
@@ -108,6 +109,34 @@ impl SerializedData {
         Ok(range)
     }
 
+    pub(crate) fn mapping_range(&self, entity: Entity) -> Range<usize> {
+        self.mappings
+            .get(&entity)
+            .expect("referenced mapping should be serialized before packing")
+            .clone()
+    }
+
+    pub(crate) fn entity_range(&self, entity: Entity) -> Range<usize> {
+        self.entities
+            .get(&entity)
+            .expect("referenced entity should be serialized before packing")
+            .clone()
+    }
+
+    pub(crate) fn fns_id_range(&self, fns_id: FnsId) -> Range<usize> {
+        self.fns_ids
+            .get(&fns_id)
+            .expect("referenced fns ID should be serialized before packing")
+            .clone()
+    }
+
+    pub(crate) fn tick_range(&self, tick: RepliconTick) -> Range<usize> {
+        self.ticks
+            .get(&tick)
+            .expect("server tick should be serialized before packing")
+            .clone()
+    }
+
     pub(crate) fn write_component(
         &mut self,
         ctx: &mut SerializeCtx,
@@ -133,14 +162,14 @@ impl SerializedData {
         })
     }
 
-    pub(crate) fn write_entity(&mut self, entity: Entity) -> Result<Range<usize>> {
+    fn write_entity(&mut self, entity: Entity) -> Result<Range<usize>> {
         self.write_with(|bytes| {
             postcard_utils::entity_to_extend_mut(&entity, bytes)?;
             Ok(())
         })
     }
 
-    pub(crate) fn write_fns_id(&mut self, fns_id: FnsId) -> Result<Range<usize>> {
+    fn write_fns_id(&mut self, fns_id: FnsId) -> Result<Range<usize>> {
         self.write_with(|bytes| {
             postcard_utils::to_extend_mut(&fns_id, bytes)?;
             Ok(())

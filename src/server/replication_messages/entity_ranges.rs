@@ -4,7 +4,7 @@ use smallvec::SmallVec;
 use bevy::prelude::*;
 use postcard::experimental::serialized_size;
 
-/// Component insertions, mutations or removals for an entity in form of serialized ranges
+/// Component insertions or mutations for an entity in form of serialized ranges
 /// from [`SerializedData`](super::serialized_data::SerializedData).
 ///
 /// Used inside [`Updates`](super::updates::Updates) and
