@@ -56,6 +56,29 @@
 > | 1000 | Server memory (RSS) | 373 MiB | 287 MiB |
 > | 2000 | Ticks per second (target 20) | not sustained | 20.0 |
 >
+> **Using this fork.** The fork keeps the crate name and version of the upstream release it is based on,
+> so the simplest way to try it is to patch `bevy_replicon` for your whole dependency graph. That also
+> covers crates that depend on replicon themselves, such as messaging backends:
+>
+> ```toml
+> [patch.crates-io]
+> bevy_replicon = { git = "https://github.com/newamber/bevy_replicon", rev = "<commit>" }
+> ```
+>
+> Pin a `rev` rather than following `master`, because `master` moves when upstream releases are merged
+> in. Your own dependency stays `bevy_replicon = "0.45"`. To get the allow-list visibility, register
+> an entity scope with `FilterRegistry::register_scope::<Entity>(.., ScopeLifetime::WhileVisible)`,
+> then use the `VisibilityWriter` system parameter instead of `ClientVisibility::set`: `attach` the
+> scope bit to an entity, and `grant` or `revoke` it per client as they come into or leave range. The development-only
+> features are `op_counters` (operation counts per send pass) and `pass_spans` (`tracing` spans per
+> stage); enable them only in development builds.
+>
+> **Maintenance plan.** We will try to follow every upstream release and merge it into this fork.
+> When upstream diverges far enough that keeping up would mean redesigning the fork (many conflicts,
+> or a different direction for the same problem), we will stop maintaining it, switch our own project
+> back to upstream, and archive this repository as a read-only reference. If upstream solves the
+> problem in its own way, that is the outcome we hope for.
+>
 > **Authorship and contributions.** Most of the ideas behind these changes were worked out by the
 > maintainer of this fork. Because of limited time, the implementation was written mainly by Claude
 > (an AI model by Anthropic) under the maintainer's direction and review. The Bevy community asks that
