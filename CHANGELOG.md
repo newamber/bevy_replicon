@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Queue `ClientVisibility::set` writes and apply them at the start of `ServerSystems::Send`.
 - Store visibility in `VisibilityGrants` instead of per-client deny lists in `ClientVisibility`. Cleaning up a despawned entity now costs the number of its grants instead of the number of clients.
 - Plan a new entity only for the clients granted one of its entity-scope bits, unless one of the bits is `AlwaysPresent`.
+- Plan changes for groups of clients in parallel on the `ComputeTaskPool`.
 
 ### Deprecated
 

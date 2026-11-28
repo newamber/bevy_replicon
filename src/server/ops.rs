@@ -1,7 +1,11 @@
-//! Deterministic operation counts for the server send pass.
+//! Deterministic operation counts for the server send pass, and the shard override that makes
+//! them comparable across planning shard counts.
 //!
 //! The real counters exist only with the development-only `op_counters` feature; without it the
 //! systems take a zero-sized `NoReplicationOps` whose `record` compiles to nothing.
+
+#[cfg(feature = "op_counters")]
+use core::num::NonZeroUsize;
 
 use bevy::prelude::*;
 
@@ -17,6 +21,7 @@ pub(crate) enum ReplicationOp {
     IsVisibleCall,
     GrantCleanup,
     GrantWrite,
+    OutsidePassHolder,
 }
 
 /// Operation counts of the last server send pass ([`ServerSystems::Send`](super::ServerSystems::Send)).
@@ -36,8 +41,10 @@ pub struct ReplicationOps {
     /// systems, including the clients checked by the change pre-check.
     pub pair_evaluations: u64,
     /// Allow-list resolutions in
-    /// [`VisibilityGrants`](super::visibility::grants::VisibilityGrants): once per source
-    /// entity for per-entity sources, once per evaluated pair for per-client sources.
+    /// [`VisibilityGrants`](super::visibility::grants::VisibilityGrants), once per evaluated pair
+    /// for per-client sources. A per-entity source resolves its entry once in each planning shard
+    /// that routes one of its candidate clients but counts once per source entity, so the count
+    /// does not depend on the shard count.
     pub visibility_lookups: u64,
     /// Entity lookups in a client's `ClientTicks` table.
     pub client_ticks_lookups: u64,
@@ -65,6 +72,13 @@ pub struct ReplicationOps {
     /// duplicate `attach`, redundant `grant` or `revoke`, and `detach` of an unattached bit)
     /// contribute 0.
     pub grant_writes: u64,
+    /// Planning shards the send pass used: 1 when it planned on the calling thread, more when it
+    /// split the clients across [`ComputeTaskPool`](bevy::tasks::ComputeTaskPool) tasks.
+    pub plan_shards: u64,
+    /// Entity holders a planning shard routed and skipped because their client is outside the
+    /// pass. Every holder belongs to exactly one shard, so the count does not depend on the
+    /// shard count.
+    pub outside_pass_holders: u64,
     pending_is_visible_calls: u64,
     pending_grant_writes: u64,
 }
@@ -95,8 +109,50 @@ impl ReplicationOps {
             ReplicationOp::IsVisibleCall => &mut self.pending_is_visible_calls,
             ReplicationOp::GrantCleanup => &mut self.grant_cleanups,
             ReplicationOp::GrantWrite => &mut self.pending_grant_writes,
+            ReplicationOp::OutsidePassHolder => &mut self.outside_pass_holders,
         };
         *counter += count;
+    }
+
+    /// Records that the send pass planned with `shards` shards.
+    pub(crate) fn record_plan_shards(&mut self, shards: usize) {
+        self.plan_shards = self.plan_shards.max(shards as u64);
+    }
+
+    /// Adds every counter of `other`, merging the counts of one planning task into the pass;
+    /// [`Self::plan_shards`] keeps the larger of the two.
+    ///
+    /// Destructures `other` without `..`, so a new counter field does not compile until it is
+    /// added here too.
+    pub(crate) fn accumulate(&mut self, other: &Self) {
+        let Self {
+            pair_evaluations,
+            visibility_lookups,
+            client_ticks_lookups,
+            snapshot_serializations,
+            diff_serializations,
+            scanned_entities,
+            is_visible_calls,
+            grant_cleanups,
+            grant_writes,
+            plan_shards,
+            outside_pass_holders,
+            pending_is_visible_calls,
+            pending_grant_writes,
+        } = *other;
+        self.pair_evaluations += pair_evaluations;
+        self.visibility_lookups += visibility_lookups;
+        self.client_ticks_lookups += client_ticks_lookups;
+        self.snapshot_serializations += snapshot_serializations;
+        self.diff_serializations += diff_serializations;
+        self.scanned_entities += scanned_entities;
+        self.is_visible_calls += is_visible_calls;
+        self.grant_cleanups += grant_cleanups;
+        self.grant_writes += grant_writes;
+        self.record_plan_shards(plan_shards as usize);
+        self.outside_pass_holders += outside_pass_holders;
+        self.pending_is_visible_calls += pending_is_visible_calls;
+        self.pending_grant_writes += pending_grant_writes;
     }
 }
 
@@ -112,6 +168,12 @@ impl NoReplicationOps {
 
     #[inline(always)]
     pub(crate) fn record(&mut self, _op: ReplicationOp, _count: usize) {}
+
+    #[inline(always)]
+    pub(crate) fn record_plan_shards(&mut self, _shards: usize) {}
+
+    #[inline(always)]
+    pub(crate) fn accumulate(&mut self, _other: &Self) {}
 }
 
 /// Counter sink passed to helper functions.
@@ -125,3 +187,82 @@ pub(crate) type OpsSink = NoReplicationOps;
 pub(crate) type OpsParam<'w> = ResMut<'w, ReplicationOps>;
 #[cfg(not(feature = "op_counters"))]
 pub(crate) type OpsParam<'s> = Local<'s, NoReplicationOps>;
+
+/// Forces the number of planning shards in the server send pass.
+///
+/// Development-only (`op_counters` feature, rejected in release builds). Without it the send pass
+/// plans with one shard per [`ComputeTaskPool`](bevy::tasks::ComputeTaskPool) thread. Tests
+/// insert it to run the sharded path regardless of the machine: on a single-threaded pool the
+/// shards are still separate tasks of one `scope`, run one after another on the calling thread,
+/// so their output can be compared across shard counts without depending on thread scheduling.
+#[cfg(feature = "op_counters")]
+#[derive(Resource, Debug, Clone, Copy)]
+pub struct PlanShards(pub NonZeroUsize);
+
+/// System parameter giving access to [`PlanShards`].
+#[cfg(feature = "op_counters")]
+pub(crate) type PlanShardsParam<'w> = Option<Res<'w, PlanShards>>;
+#[cfg(not(feature = "op_counters"))]
+pub(crate) type PlanShardsParam = ();
+
+/// Returns the shard count forced by [`PlanShards`], if any.
+#[cfg(feature = "op_counters")]
+pub(crate) fn forced_shards(shards: &PlanShardsParam) -> Option<usize> {
+    shards.as_deref().map(|shards| shards.0.get())
+}
+
+/// Returns `None`: shard counts are forced only with `op_counters`.
+#[cfg(not(feature = "op_counters"))]
+#[inline(always)]
+pub(crate) fn forced_shards(_shards: &PlanShardsParam) -> Option<usize> {
+    None
+}
+
+#[cfg(all(test, feature = "op_counters"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accumulate_adds_every_counter() {
+        let ops = [
+            ReplicationOp::PairEvaluation,
+            ReplicationOp::VisibilityLookup,
+            ReplicationOp::ClientTicksLookup,
+            ReplicationOp::SnapshotSerialization,
+            ReplicationOp::DiffSerialization,
+            ReplicationOp::ScannedEntity,
+            ReplicationOp::IsVisibleCall,
+            ReplicationOp::GrantCleanup,
+            ReplicationOp::GrantWrite,
+            ReplicationOp::OutsidePassHolder,
+        ];
+        let mut shard = ReplicationOps {
+            is_visible_calls: 100,
+            grant_writes: 200,
+            ..Default::default()
+        };
+        shard.record_plan_shards(3);
+        for (count, &op) in ops.iter().enumerate() {
+            shard.record(op, count + 1);
+        }
+
+        let mut total = shard;
+        total.accumulate(&shard);
+
+        let mut expected = shard;
+        for (count, &op) in ops.iter().enumerate() {
+            expected.record(op, count + 1);
+        }
+        expected.is_visible_calls *= 2;
+        expected.grant_writes *= 2;
+        assert_eq!(total, expected);
+        assert_eq!(total.plan_shards, 3);
+
+        let mut larger = ReplicationOps::default();
+        larger.record_plan_shards(5);
+        total.accumulate(&larger);
+        assert_eq!(total.plan_shards, 5);
+        total.accumulate(&shard);
+        assert_eq!(total.plan_shards, 5);
+    }
+}

@@ -8,7 +8,12 @@
 //! against every client. A pair re-enumerated by a second source is deduplicated inside
 //! `plan_pair`, which still counts as a pair evaluation plus one ticks lookup but does
 //! no per-pair mask lookup; each per-entity source resolves its entity's allow-list
-//! entry once before enumerating, counted as a single visibility lookup.
+//! entry once in each planning shard that routes one of its candidate clients, counted as a
+//! single visibility lookup per source. Each of a source's holders outside the pass is
+//! routed to exactly one planning shard and skipped there, counted as
+//! `outside_pass_holders`.
+
+use core::num::NonZeroUsize;
 
 use bevy::{
     ecs::{entity_disabling::Disabled, system::RunSystemOnce},
@@ -18,7 +23,7 @@ use bevy::{
 use bevy_replicon::{
     prelude::*,
     server::{
-        ReplicationOps,
+        PlanShards, ReplicationOps,
         visibility::{
             client_visibility::ClientVisibility,
             filters_mask::FilterBit,
@@ -1161,6 +1166,121 @@ fn unacked_client_does_not_affect_other_clients() {
     );
 }
 
+#[test]
+fn sharded_planning_matches_one_shard() {
+    // 16 clients in 4 shards of 4; every client sees every entity, so each holder list spans
+    // all shards.
+    let mut comparison = ShardComparison::new(16, 4);
+
+    // Re-evaluation of every new client and `new` sources against every client.
+    let (_, sent) = comparison.pass(|_| ());
+    assert!(sent > 0);
+    // Changed entities against their holders.
+    let (_, sent) = comparison.pass(|scenario| scenario.change(25));
+    assert!(sent > 0);
+    // Unacknowledged mutations stay pending and are sent again.
+    let (ops, sent) = comparison.pass(|_| ());
+    assert!(ops.pair_evaluations > 0);
+    assert!(sent > 0);
+    // Visibility changes on clients in different shards.
+    comparison.pass(|scenario| {
+        let entity = scenario.entities[0];
+        scenario.show(entity, &[1, 6, 11], false);
+    });
+    comparison.pass(|scenario| {
+        let entity = scenario.entities[0];
+        scenario.show(entity, &[6], true);
+    });
+    // A new entity granted to a few clients in different shards.
+    comparison.pass(|scenario| {
+        let entity = scenario.app.world_mut().spawn((Replicated, Value(0))).id();
+        scenario.show(entity, &[0, 9, 15], true);
+        scenario.entities.push(entity);
+    });
+    // A new client re-evaluates every entity.
+    comparison.pass(|scenario| {
+        let mut visibility = ClientVisibility::default();
+        for &entity in &scenario.entities {
+            visibility.set(entity, scenario.bit, true);
+        }
+        let client = scenario
+            .app
+            .world_mut()
+            .spawn((ConnectedClient { max_size: 1200 }, visibility))
+            .id();
+        scenario.clients.push(client);
+    });
+    comparison.pass(|scenario| {
+        let entity = scenario.entities[3];
+        scenario.app.world_mut().despawn(entity);
+    });
+}
+
+#[test]
+fn more_shards_than_clients() {
+    let mut comparison = ShardComparison::new(5, 8);
+
+    comparison.pass(|_| ());
+    comparison.pass(|scenario| scenario.change(40));
+}
+
+#[test]
+fn sharded_planning_without_clients() {
+    let mut comparison = ShardComparison::new(0, 4);
+
+    let (ops, sent) = comparison.pass(|scenario| {
+        scenario.app.world_mut().spawn((Replicated, Value(0)));
+    });
+    assert_eq!(ops.pair_evaluations, 0);
+    assert_eq!(sent, 0);
+}
+
+#[test]
+fn shard_boundary_inside_holders() {
+    // 8 clients in 2 shards of 4; every entity is held by all 8.
+    let mut comparison = ShardComparison::new(8, 2);
+    comparison.pass(|_| ());
+
+    let (ops, _) = comparison.pass(|scenario| {
+        let entity = scenario.entities[0];
+        scenario.app.world_mut().get_mut::<Value>(entity).unwrap().0 += 1;
+    });
+
+    // Each shard routes its half of the holder list: all 8 holders evaluated once, and the
+    // entity's allow-list entry counted once.
+    assert_eq!(ops.pair_evaluations, 8);
+    assert_eq!(ops.visibility_lookups, 1);
+}
+
+#[test]
+fn sharded_holder_outside_pass() {
+    // 6 clients; after removing `ClientVisibility` from clients 0, 1 and 4 they still hold
+    // every entity but are outside the pass, which splits clients 2, 3 | 5 into 2 shards.
+    // Client 0 sits below the first pass client, so only the first shard's missing lower
+    // bound routes it.
+    let mut comparison = ShardComparison::new(6, 2);
+    comparison.pass(|_| ());
+
+    let (ops, _) = comparison.pass(|scenario| {
+        for client in [0, 1, 4] {
+            scenario
+                .app
+                .world_mut()
+                .entity_mut(scenario.clients[client])
+                .remove::<ClientVisibility>();
+        }
+        let entity = scenario.entities[0];
+        scenario.app.world_mut().get_mut::<Value>(entity).unwrap().0 += 1;
+    });
+
+    // Each shard skips the outside holders in its index range: holders 0 and 1 below the
+    // first shard's lower bound, holder 4 inside it. A lower bound on the first shard would
+    // drop 0 and 1 from the routed set and lower the skip count.
+    assert_eq!(ops.pair_evaluations, 3);
+    assert_eq!(ops.outside_pass_holders, 3);
+    assert_eq!(ops.visibility_lookups, 1);
+}
+
 const FIXED_WINDOW_VISIBLE: usize = 8;
 
 /// `n` clients and `n` replicated entities; each client sees a fixed `k = 8` entities.
@@ -1255,6 +1375,8 @@ fn exchange_all(server: &mut App, clients: &mut [App]) {
 struct Scenario {
     app: App,
     entities: Vec<Entity>,
+    clients: Vec<Entity>,
+    bit: FilterBit,
 }
 
 impl Scenario {
@@ -1275,17 +1397,44 @@ impl Scenario {
         let entities: Vec<_> = (0..n)
             .map(|_| app.world_mut().spawn((Replicated, Value(0))).id())
             .collect();
-        for client_index in 0..n {
-            let mut visibility = ClientVisibility::default();
-            for (entity_index, &entity) in entities.iter().enumerate() {
-                let visible = (entity_index + n - client_index) % n < VISIBLE;
-                visibility.set(entity, bit, visible);
-            }
-            app.world_mut()
-                .spawn((ConnectedClient { max_size: 1200 }, visibility));
-        }
+        let clients = (0..n)
+            .map(|client_index| {
+                let mut visibility = ClientVisibility::default();
+                for (entity_index, &entity) in entities.iter().enumerate() {
+                    let visible = (entity_index + n - client_index) % n < VISIBLE;
+                    visibility.set(entity, bit, visible);
+                }
+                app.world_mut()
+                    .spawn((ConnectedClient { max_size: 1200 }, visibility))
+                    .id()
+            })
+            .collect();
 
-        Self { app, entities }
+        Self {
+            app,
+            entities,
+            clients,
+            bit,
+        }
+    }
+
+    /// Like [`Self::new`], with planning forced to `shards` shards.
+    fn sharded(n: usize, shards: usize) -> Self {
+        let mut scenario = Self::new(n);
+        let shards = NonZeroUsize::new(shards).expect("shard count should be positive");
+        scenario.app.insert_resource(PlanShards(shards));
+        scenario
+    }
+
+    /// Sets the entity's visibility for each listed client.
+    fn show(&mut self, entity: Entity, clients: &[usize], visible: bool) {
+        for &client in clients {
+            self.app
+                .world_mut()
+                .get_mut::<ClientVisibility>(self.clients[client])
+                .unwrap()
+                .set(entity, self.bit, visible);
+        }
     }
 
     /// Mutates the first `percent`% of the entities.
@@ -1301,6 +1450,81 @@ impl Scenario {
         self.app.update();
         *self.app.world().resource::<ReplicationOps>()
     }
+}
+
+/// The same [`Scenario`] planned with one shard and with more shards.
+///
+/// The crate's tests run a single-threaded [`ComputeTaskPool`](bevy::tasks::ComputeTaskPool),
+/// so the shards run one after another on the test thread, but through the same slicing,
+/// `scope` tasks, and count merging as on a multi-threaded pool.
+struct ShardComparison {
+    one: Scenario,
+    many: Scenario,
+}
+
+impl ShardComparison {
+    fn new(n: usize, shards: usize) -> Self {
+        Self {
+            one: Scenario::sharded(n, 1),
+            many: Scenario::sharded(n, shards),
+        }
+    }
+
+    /// Applies `step` to both scenarios, runs one send pass in each, and asserts both send the
+    /// same `(client, channel, bytes)` messages and count the same operations, apart from
+    /// [`ReplicationOps::plan_shards`]: one shard in the first app and, once the pass has at least
+    /// two clients, more than one in the second.
+    ///
+    /// Returns the operation counts and the number of sent messages.
+    fn pass(&mut self, step: impl Fn(&mut Scenario)) -> (ReplicationOps, usize) {
+        step(&mut self.one);
+        step(&mut self.many);
+        // Messages name clients by `Entity`, so they are comparable only with equal ids.
+        assert_eq!(
+            world_entities(&mut self.one.app),
+            world_entities(&mut self.many.app),
+            "both apps should allocate the same entity ids",
+        );
+
+        let ops = self.one.send_pass();
+        let mut many = self.many.send_pass();
+        assert_eq!(ops.plan_shards, 1);
+        if pass_clients(&mut self.many.app) >= 2 {
+            assert!(
+                many.plan_shards > 1,
+                "the sharded app should plan in shards"
+            );
+        }
+        many.plan_shards = ops.plan_shards;
+        assert_eq!(many, ops);
+        let sent = drain_sent(&mut self.one.app);
+        assert_eq!(drain_sent(&mut self.many.app), sent);
+        (ops, sent.len())
+    }
+}
+
+/// Returns the number of clients in the send pass.
+fn pass_clients(app: &mut App) -> usize {
+    let world = app.world_mut();
+    world
+        .query_filtered::<(), (With<ConnectedClient>, With<ClientVisibility>)>()
+        .iter(world)
+        .count()
+}
+
+fn world_entities(app: &mut App) -> Vec<Entity> {
+    let world = app.world_mut();
+    let mut entities: Vec<_> = world.query::<Entity>().iter(world).collect();
+    entities.sort_unstable();
+    entities
+}
+
+fn drain_sent(app: &mut App) -> Vec<(Entity, usize, Vec<u8>)> {
+    app.world_mut()
+        .resource_mut::<ServerMessages>()
+        .drain_sent()
+        .map(|(client, channel, bytes)| (client, channel, bytes.to_vec()))
+        .collect()
 }
 
 fn server_app() -> App {

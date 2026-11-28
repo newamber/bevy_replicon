@@ -15,7 +15,7 @@ use core::{mem, time::Duration};
 
 use bevy::{
     ecs::{
-        archetype::Archetypes,
+        archetype::{ArchetypeEntity, Archetypes},
         change_detection::{CheckChangeTicks, Tick},
         entity::{Entities, EntityHashMap, EntityHashSet, EntityLocation},
         entity_disabling::Disabled,
@@ -26,6 +26,7 @@ use bevy::{
     },
     platform::collections::HashSet,
     prelude::*,
+    tasks::{ComputeTaskPool, TaskPool},
     time::common_conditions::on_timer,
 };
 use bytes::Buf;
@@ -72,9 +73,9 @@ use visibility::{
     new_candidate_bits,
 };
 
+use ops::{OpsParam, OpsSink, PlanShardsParam, ReplicationOp, forced_shards};
 #[cfg(feature = "op_counters")]
-pub use ops::ReplicationOps;
-use ops::{OpsParam, OpsSink, ReplicationOp};
+pub use ops::{PlanShards, ReplicationOps};
 
 pub struct ServerPlugin {
     /// Schedule in which [`ServerTick`] is incremented.
@@ -853,7 +854,8 @@ const OUTSIDE_PASS: u32 = u32::MAX;
 
 /// How a pair's allow-list entry is obtained inside [`plan_pair`].
 enum ScopeResolution<'a> {
-    /// Per-entity sources: resolved once per source entity.
+    /// Per-entity sources: resolved once per planning shard that routes a candidate client,
+    /// counted once per source entity when the sources are built.
     Resolved(Option<&'a ScopedEntity>),
     /// Per-client sources: resolved per pair after deduplication.
     Unresolved,
@@ -862,11 +864,17 @@ enum ScopeResolution<'a> {
 impl ScopeResolution<'_> {
     /// Returns the hidden mask for `client`, counting one
     /// [`ReplicationOp::VisibilityLookup`] only for [`ScopeResolution::Unresolved`].
-    fn hidden(&self, ctx: &mut CollectCtx, entity: Entity, client: Entity) -> FiltersMask {
+    fn hidden(
+        &self,
+        ctx: &PlanCtx,
+        ops: &mut OpsSink,
+        entity: Entity,
+        client: Entity,
+    ) -> FiltersMask {
         match self {
             Self::Resolved(scoped) => scoped.map_or_default(|scoped| scoped.hidden(client)),
             Self::Unresolved => {
-                ctx.ops.record(ReplicationOp::VisibilityLookup, 1);
+                ops.record(ReplicationOp::VisibilityLookup, 1);
                 ctx.grants.hidden(entity, client)
             }
         }
@@ -890,8 +898,10 @@ impl ScopeResolution<'_> {
 ///    [`new_candidate_bits`]).
 ///
 /// Each pair is deduplicated via [`EntityTicks::visited`] or [`ClientPending::planned_unheld`]
-/// and evaluated once by [`plan_pair`]. Planning finishes with [`serialize_changes`] inside
-/// the same system so entities, archetypes, and components cannot change before serialization.
+/// and evaluated once by [`plan_pair`]. Steps 2 and 3 write only the evaluated client, so
+/// [`plan_pass`] splits the clients into shards planned in parallel on the [`ComputeTaskPool`].
+/// Planning finishes with [`serialize_changes`] inside the same system so entities, archetypes,
+/// and components cannot change before serialization.
 fn collect_changes(
     (archetypes, entities): (&Archetypes, &Entities),
     query: ReplicationQuery,
@@ -914,18 +924,18 @@ fn collect_changes(
         ResMut<SerializedData>,
     ),
     (mut changes, mut holders): (ResMut<TickChanges>, ResMut<EntityHolders>),
-    (slots, signatures, client_indices, tracked, mut ops): (
+    (slots, signatures, client_indices, tracked, mut ops, plan_shards): (
         Res<ClientSlots>,
         Query<&Signature>,
-        Query<&ClientIndex>,
+        Query<'_, '_, &'static ClientIndex>,
         Query<'_, '_, &'static mut TicksTracked, AllowDisabling>,
         OpsParam,
+        PlanShardsParam,
     ),
     mut clients: Query<ClientData>,
     (
         mut indices_buffer,
-        mut entities_buffer,
-        mut pending_buffer,
+        mut plan_buffers,
         mut positions,
         mut sources,
         mut seen,
@@ -934,8 +944,7 @@ fn collect_changes(
         mut failed_entities,
     ): (
         Local<Vec<ClientIndex>>,
-        Local<Vec<Entity>>,
-        Local<Vec<Entity>>,
+        Local<Vec<PlanBuffers>>,
         Local<Vec<u32>>,
         Local<Vec<SourceEntity>>,
         Local<EntityHashSet>,
@@ -1007,10 +1016,20 @@ fn collect_changes(
         }
     }
 
+    // `Archetypes` is not `Sync` (archetype edges hold non-`Sync` required component
+    // constructors), so planning tasks get the entity lists instead.
+    let replicated_entities: Vec<_> = replicated_archetypes
+        .iter()
+        .map(|replicated_archetype| {
+            // SAFETY: all IDs from replicated archetypes obtained from real archetypes.
+            unsafe { archetypes.get(replicated_archetype.id).unwrap_unchecked() }.entities()
+        })
+        .collect();
+
     let pass = changes.begin_pass();
-    let mut ctx = CollectCtx {
+    let ctx = PlanCtx {
         entities,
-        archetypes,
+        replicated_entities: &replicated_entities,
         query: &query,
         registry: &registry,
         filter_registry: &filter_registry,
@@ -1020,32 +1039,19 @@ fn collect_changes(
         tracked: &tracked,
         server_tick: **server_tick,
         pass,
-        ops: &mut ops,
     };
 
     let mut pass_items: Vec<_> = clients.iter_mut().collect();
-    pass_items.sort_unstable_by_key(|item| *item.7);
+    pass_items.sort_unstable_by_key(client_index);
 
     positions.clear();
     positions.resize(slots.slot_count(), OUTSIDE_PASS);
     for (pos, item) in pass_items.iter().enumerate() {
-        positions[item.7.as_usize()] = pos as u32;
+        positions[client_index(item).as_usize()] = pos as u32;
     }
 
-    // Per-client sources: re-evaluations, visibility changes, and unacknowledged mutations.
-    for item in &mut pass_items {
-        let mut pass = ClientPass::new(item);
-        collect_client_sources(
-            &mut ctx,
-            &signatures,
-            &mut pass,
-            &mut entities_buffer,
-            &mut pending_buffer,
-        );
-    }
-
-    // Per-entity sources: changed and structural entities against their holders, and new
-    // entities against their candidate clients.
+    // Per-entity sources: changed and structural entities, and new entities. Resolved once here
+    // so every shard sees the same order.
     sources.clear();
     if !pass_items.is_empty() {
         seen.clear();
@@ -1062,77 +1068,50 @@ fn collect_changes(
             let Some((location, _)) = ctx.resolve(entity) else {
                 continue;
             };
+            let is_new = changes.new.contains(&entity);
+            // Counted here, once per source that has a candidate client, so the count does not
+            // depend on how the clients are sharded: new sources always resolve their allow-list
+            // entry, other sources only when a holder is in the pass.
+            if cfg!(feature = "op_counters")
+                && (is_new
+                    || holders
+                        .get(entity)
+                        .iter()
+                        .any(|index| positions[index.as_usize()] != OUTSIDE_PASS))
+            {
+                ops.record(ReplicationOp::VisibilityLookup, 1);
+            }
             sources.push(SourceEntity {
                 entity,
                 location,
-                is_new: changes.new.contains(&entity),
+                is_new,
             });
         }
-
-        for source in sources.iter() {
-            let replicated_archetype = ctx
-                .replicated_archetypes
-                .get(source.location.archetype_id)
-                .expect("resolved source should have a replicated archetype");
-            if source.is_new {
-                ctx.ops.record(ReplicationOp::VisibilityLookup, 1);
-                let scope = ctx.grants.scope(source.entity);
-                // `None` from `new_candidate_bits`: every client in the pass; otherwise
-                // the granted clients that are in the pass.
-                let candidates = scope.zip(new_candidate_bits(scope, ctx.filter_registry));
-                let all = candidates
-                    .is_none()
-                    .then_some(0..pass_items.len())
-                    .into_iter()
-                    .flatten();
-                let granted = candidates
-                    .into_iter()
-                    .flat_map(|(scoped, bits)| scoped.granted_any(bits))
-                    .filter_map(|client| {
-                        let pos = positions[client_indices.get(client).ok()?.as_usize()];
-                        (pos != OUTSIDE_PASS).then_some(pos as usize)
-                    });
-                for pos in all.chain(granted) {
-                    let mut pass = ClientPass::new(&mut pass_items[pos]);
-                    plan_pair(
-                        &mut ctx,
-                        &signatures,
-                        source.entity,
-                        source.location,
-                        replicated_archetype,
-                        ScopeResolution::Resolved(scope),
-                        &mut pass,
-                    );
-                }
-            } else {
-                let mut scope = None;
-                for &index in holders.get(source.entity) {
-                    let pos = positions[index.as_usize()];
-                    if pos == OUTSIDE_PASS {
-                        debug_assert!(
-                            slots.is_occupied(index),
-                            "`{index:?}` should belong to a client holding entities",
-                        );
-                        continue;
-                    }
-                    let scope = *scope.get_or_insert_with(|| {
-                        ctx.ops.record(ReplicationOp::VisibilityLookup, 1);
-                        ctx.grants.scope(source.entity)
-                    });
-                    let mut pass = ClientPass::new(&mut pass_items[pos as usize]);
-                    plan_pair(
-                        &mut ctx,
-                        &signatures,
-                        source.entity,
-                        source.location,
-                        replicated_archetype,
-                        ScopeResolution::Resolved(scope),
-                        &mut pass,
-                    );
-                }
-            }
-        }
     }
+
+    let pass_sources = PassSources {
+        sources: &sources,
+        positions: &positions,
+        holders: &holders,
+        slots: &slots,
+        client_indices: &client_indices,
+    };
+    let pool = ComputeTaskPool::try_get().map(|pool| &**pool);
+    let forced = forced_shards(&plan_shards);
+    debug_assert!(
+        forced.is_none() || pool.is_some(),
+        "`PlanShards` needs a `ComputeTaskPool` to shard the send pass",
+    );
+    let shards = forced.unwrap_or_else(|| pool.map_or(1, TaskPool::thread_num));
+    plan_pass(
+        &ctx,
+        &mut ops,
+        &signatures,
+        &pass_sources,
+        &mut pass_items,
+        &mut plan_buffers,
+        pool.map(|pool| (pool, shards)),
+    );
 
     drop(pass_items);
 
@@ -1158,9 +1137,163 @@ fn collect_changes(
     )
 }
 
+/// Plans every client of the pass.
+///
+/// With `sharding`, the clients are split into that many contiguous runs (fewer when there are
+/// fewer clients), each planned by one task of a [`TaskPool::scope`] on that pool. Without it, or
+/// when one run would hold every client, the pass is planned on this thread.
+///
+/// Each shard writes only its own clients, its own [`PlanBuffers`], and its own [`OpsSink`],
+/// merged into `ops` after the scope. Each client sees the same [`plan_pair`] calls in the same
+/// order for any shard count, so the planned messages do not depend on it.
+fn plan_pass(
+    ctx: &PlanCtx,
+    ops: &mut OpsSink,
+    signatures: &Query<&Signature>,
+    pass_sources: &PassSources,
+    pass_items: &mut [ClientItem],
+    buffers: &mut Vec<PlanBuffers>,
+    sharding: Option<(&TaskPool, usize)>,
+) {
+    let Some((pool, shard_len)) = sharding
+        .map(|(pool, shards)| (pool, pass_items.len().div_ceil(shards.max(1))))
+        .filter(|&(_, shard_len)| shard_len < pass_items.len())
+    else {
+        buffers.resize_with(1, Default::default);
+        let shard = PlanShard {
+            items: pass_items,
+            offset: 0,
+            next_first: None,
+            buffers: &mut buffers[0],
+        };
+        plan_shard(ctx, ops, signatures, pass_sources, shard);
+        ops.record_plan_shards(1);
+        return;
+    };
+
+    buffers.resize_with(pass_items.len().div_ceil(shard_len), Default::default);
+    let shard_ops = pool.scope(|scope| {
+        let mut chunks = pass_items
+            .chunks_mut(shard_len)
+            .zip(buffers.iter_mut())
+            .peekable();
+        let mut offset = 0;
+        while let Some((items, buffers)) = chunks.next() {
+            let shard = PlanShard {
+                offset,
+                next_first: chunks.peek().map(|(next, _)| client_index(&next[0])),
+                items,
+                buffers,
+            };
+            offset += shard.items.len();
+            scope.spawn(async move {
+                let mut ops = OpsSink::default();
+                plan_shard(ctx, &mut ops, signatures, pass_sources, shard);
+                ops
+            });
+        }
+    });
+    for shard_ops in &shard_ops {
+        ops.accumulate(shard_ops);
+    }
+    ops.record_plan_shards(shard_ops.len());
+}
+
+/// Plans one shard: per-client sources of its clients, then the per-entity sources routed to them.
+fn plan_shard(
+    ctx: &PlanCtx,
+    ops: &mut OpsSink,
+    signatures: &Query<&Signature>,
+    pass_sources: &PassSources,
+    shard: PlanShard,
+) {
+    // Per-client sources: re-evaluations, visibility changes, and unacknowledged mutations.
+    for item in shard.items.iter_mut() {
+        let mut pass = ClientPass::new(item);
+        collect_client_sources(
+            ctx,
+            ops,
+            signatures,
+            &mut pass,
+            &mut shard.buffers.entities,
+            &mut shard.buffers.pending,
+        );
+    }
+
+    // Per-entity sources: changed and structural entities against their holders, and new
+    // entities against their candidate clients. Their allow-list lookups were counted when
+    // `sources` was built.
+    let shard_positions = shard.offset..shard.offset + shard.items.len();
+    for source in pass_sources.sources {
+        let replicated_archetype = ctx
+            .replicated_archetypes
+            .get(source.location.archetype_id)
+            .expect("resolved source should have a replicated archetype");
+        if source.is_new {
+            let scope = ctx.grants.scope(source.entity);
+            // `None` from `new_candidate_bits`: every client in the shard; otherwise the
+            // granted clients that are in the shard.
+            let candidates = scope.zip(new_candidate_bits(scope, ctx.filter_registry));
+            let all = candidates
+                .is_none()
+                .then_some(0..shard.items.len())
+                .into_iter()
+                .flatten();
+            let granted = candidates
+                .into_iter()
+                .flat_map(|(scoped, bits)| scoped.granted_any(bits))
+                .filter_map(|client| {
+                    let index = pass_sources.client_indices.get(client).ok()?;
+                    // `OUTSIDE_PASS` is never inside the shard's positions.
+                    let pos = pass_sources.positions[index.as_usize()] as usize;
+                    shard_positions.contains(&pos).then(|| pos - shard.offset)
+                });
+            for local in all.chain(granted) {
+                let mut pass = ClientPass::new(&mut shard.items[local]);
+                plan_pair(
+                    ctx,
+                    ops,
+                    signatures,
+                    source.entity,
+                    source.location,
+                    replicated_archetype,
+                    ScopeResolution::Resolved(scope),
+                    &mut pass,
+                );
+            }
+        } else {
+            let mut scope = None;
+            for &index in shard.holders(pass_sources.holders.get(source.entity)) {
+                let pos = pass_sources.positions[index.as_usize()];
+                if pos == OUTSIDE_PASS {
+                    debug_assert!(
+                        pass_sources.slots.is_occupied(index),
+                        "`{index:?}` should belong to a client holding entities",
+                    );
+                    ops.record(ReplicationOp::OutsidePassHolder, 1);
+                    continue;
+                }
+                let scope = *scope.get_or_insert_with(|| ctx.grants.scope(source.entity));
+                let mut pass = ClientPass::new(&mut shard.items[pos as usize - shard.offset]);
+                plan_pair(
+                    ctx,
+                    ops,
+                    signatures,
+                    source.entity,
+                    source.location,
+                    replicated_archetype,
+                    ScopeResolution::Resolved(scope),
+                    &mut pass,
+                );
+            }
+        }
+    }
+}
+
 /// Enumerates and evaluates per-client candidate sources.
 fn collect_client_sources(
-    ctx: &mut CollectCtx,
+    ctx: &PlanCtx,
+    ops: &mut OpsSink,
     signatures: &Query<&Signature>,
     pass: &mut ClientPass,
     entities_buffer: &mut Vec<Entity>,
@@ -1173,20 +1306,15 @@ fn collect_client_sources(
     mem::swap(&mut pass.pending.entities, pending_buffer);
 
     if pass.pending.reevaluate_all {
-        for replicated_archetype in ctx.replicated_archetypes.iter() {
-            // SAFETY: all IDs from replicated archetypes obtained from real archetypes.
-            let archetype = unsafe {
-                ctx.archetypes
-                    .get(replicated_archetype.id)
-                    .unwrap_unchecked()
-            };
-            for archetype_entity in archetype.entities() {
+        for &archetype_entities in ctx.replicated_entities {
+            for archetype_entity in archetype_entities {
                 let entity = archetype_entity.id();
                 let Some((location, resolved_archetype)) = ctx.resolve(entity) else {
                     continue;
                 };
                 plan_pair(
                     ctx,
+                    ops,
                     signatures,
                     entity,
                     location,
@@ -1208,6 +1336,7 @@ fn collect_client_sources(
             };
             plan_pair(
                 ctx,
+                ops,
                 signatures,
                 entity,
                 location,
@@ -1224,6 +1353,7 @@ fn collect_client_sources(
             };
             plan_pair(
                 ctx,
+                ops,
                 signatures,
                 entity,
                 location,
@@ -1241,6 +1371,55 @@ struct SourceEntity {
     entity: Entity,
     location: EntityLocation,
     is_new: bool,
+}
+
+/// Per-entity sources of one pass and the lookups that route them to clients, shared by every
+/// [`PlanShard`].
+struct PassSources<'a, 'w, 's> {
+    sources: &'a [SourceEntity],
+    /// Position in the pass by [`ClientIndex`], or [`OUTSIDE_PASS`].
+    positions: &'a [u32],
+    holders: &'a EntityHolders,
+    slots: &'a ClientSlots,
+    client_indices: &'a Query<'w, 's, &'static ClientIndex>,
+}
+
+/// Contiguous run of the pass clients, sorted by [`ClientIndex`], planned by one task of
+/// [`plan_pass`].
+struct PlanShard<'s, 'w> {
+    items: &'s mut [ClientItem<'w>],
+    /// Position of the first item in the pass.
+    offset: usize,
+    /// [`ClientIndex`] of the next shard's first client; `None` for the last shard.
+    next_first: Option<ClientIndex>,
+    buffers: &'s mut PlanBuffers,
+}
+
+impl PlanShard<'_, '_> {
+    /// Returns the part of an entity's sorted holders that this shard routes.
+    ///
+    /// The shard routes indices from its first client up to the next shard's first client, with
+    /// no lower bound for the first shard and no upper bound for the last, so every holder,
+    /// including one outside the pass, belongs to exactly one shard.
+    fn holders<'h>(&self, holders: &'h [ClientIndex]) -> &'h [ClientIndex] {
+        let start = if self.offset == 0 {
+            0
+        } else {
+            let first = client_index(&self.items[0]);
+            holders.partition_point(|&index| index < first)
+        };
+        let end = self.next_first.map_or(holders.len(), |next| {
+            holders.partition_point(|&index| index < next)
+        });
+        &holders[start..end]
+    }
+}
+
+/// Scratch buffers of one planning shard, kept between passes.
+#[derive(Default)]
+struct PlanBuffers {
+    entities: Vec<Entity>,
+    pending: Vec<Entity>,
 }
 
 /// Client components borrowed for [`collect_changes`].
@@ -1266,6 +1445,11 @@ type ClientItem<'a> = (
     Mut<'a, ClientPending>,
     &'a ClientIndex,
 );
+
+/// Returns the [`ClientIndex`] of a [`ClientItem`].
+fn client_index(item: &ClientItem) -> ClientIndex {
+    *item.7
+}
 
 /// A client's replication state borrowed from one client's query item for that client's planning
 /// in [`collect_changes`].
@@ -1299,10 +1483,14 @@ impl<'a> ClientPass<'a> {
     }
 }
 
-/// Shared state for [`plan_pair`] during [`collect_changes`].
-struct CollectCtx<'w, 's, 'tw, 'ts, 'a> {
+/// Read-only state shared by every [`plan_pair`] call of one [`collect_changes`] pass.
+///
+/// Holds only shared references, so planning tasks can share it while each writes its own
+/// [`OpsSink`].
+struct PlanCtx<'w, 's, 'tw, 'ts, 'a> {
     entities: &'a Entities,
-    archetypes: &'a Archetypes,
+    /// Entities of each replicated archetype, in [`ReplicatedArchetypes`] order.
+    replicated_entities: &'a [&'a [ArchetypeEntity]],
     query: &'a ReplicationQuery<'w, 's>,
     registry: &'a ReplicationRegistry,
     filter_registry: &'a FilterRegistry,
@@ -1312,10 +1500,9 @@ struct CollectCtx<'w, 's, 'tw, 'ts, 'a> {
     tracked: &'a Query<'tw, 'ts, &'static mut TicksTracked, AllowDisabling>,
     server_tick: RepliconTick,
     pass: u64,
-    ops: &'a mut OpsSink,
 }
 
-impl<'a> CollectCtx<'_, '_, '_, '_, 'a> {
+impl<'a> PlanCtx<'_, '_, '_, '_, 'a> {
     /// Resolves a spawned replicated entity's location and replicated archetype, or `None`
     /// when the entity is despawned or no longer replicated.
     fn resolve(&self, entity: Entity) -> Option<(EntityLocation, &'a ReplicatedArchetype)> {
@@ -1329,7 +1516,8 @@ impl<'a> CollectCtx<'_, '_, '_, '_, 'a> {
 /// mapping, and tick-update references, deduplicated across candidate sources by
 /// [`EntityTicks::visited`] for held entities and [`ClientPending::planned_unheld`] for unheld ones.
 fn plan_pair(
-    ctx: &mut CollectCtx,
+    ctx: &PlanCtx,
+    ops: &mut OpsSink,
     signatures: &Query<&Signature>,
     entity: Entity,
     location: EntityLocation,
@@ -1337,8 +1525,8 @@ fn plan_pair(
     scope: ScopeResolution,
     pass: &mut ClientPass,
 ) {
-    ctx.ops.record(ReplicationOp::PairEvaluation, 1);
-    ctx.ops.record(ReplicationOp::ClientTicksLookup, 1);
+    ops.record(ReplicationOp::PairEvaluation, 1);
+    ops.record(ReplicationOp::ClientTicksLookup, 1);
     match pass.ticks.entity_ticks_mut(entity) {
         Some(entity_ticks) => {
             if entity_ticks.visited == ctx.pass {
@@ -1358,6 +1546,7 @@ fn plan_pair(
 
     plan_pair_components(
         ctx,
+        ops,
         signatures,
         entity,
         location,
@@ -1368,7 +1557,8 @@ fn plan_pair(
 }
 
 fn plan_pair_components(
-    ctx: &mut CollectCtx,
+    ctx: &PlanCtx,
+    ops: &mut OpsSink,
     signatures: &Query<&Signature>,
     entity: Entity,
     location: EntityLocation,
@@ -1376,7 +1566,7 @@ fn plan_pair_components(
     scope: ScopeResolution,
     pass: &mut ClientPass,
 ) {
-    let mask = scope.hidden(ctx, entity, pass.entity);
+    let mask = scope.hidden(ctx, ops, entity, pass.entity);
     let hidden_lifetime = mask.hidden_entity_lifetime(ctx.filter_registry);
     if hidden_lifetime == Some(ScopeLifetime::WhileVisible) {
         return;
