@@ -87,6 +87,10 @@ world_serialization = ["bevy/bevy_world_serialization"]
 # Replication into a scene.
 scene = ["bevy/bevy_world_serialization"]
 
+# Count operations of the server send pass in `server::ReplicationOps`.
+# Development-only, rejected in builds without `debug_assertions`.
+op_counters = ["server"]
+
 [[bench]]
 name = "replication"
 harness = false
@@ -134,6 +138,10 @@ required-features = ["client"]
 [[test]]
 name = "insertion"
 required-features = ["client", "server"]
+
+[[test]]
+name = "op_counts"
+required-features = ["client", "server", "op_counters"]
 
 [[test]]
 name = "removal"

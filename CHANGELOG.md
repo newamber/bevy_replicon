@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `op_counters` feature with `server::ReplicationOps` resource that counts the operations of each send pass. Development-only, the crate fails to compile with it when `debug_assertions` are disabled.
+
 ## [0.45.8] - 2026-11-24
 
 ### Fixed

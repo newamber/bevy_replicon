@@ -741,6 +741,12 @@ But on server we use `debug` for it to avoid flooding server logs with errors ca
 
 extern crate alloc;
 
+// Operation counters are a development-only test aid; keep them out of release builds.
+#[cfg(all(feature = "op_counters", not(debug_assertions)))]
+compile_error!(
+    "the `op_counters` feature is development-only and must not be enabled in release builds"
+);
+
 #[cfg(feature = "client")]
 pub mod client;
 pub mod compact_entity;

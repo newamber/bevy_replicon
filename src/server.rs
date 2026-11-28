@@ -1,5 +1,6 @@
 mod allow_disabling;
 pub mod message;
+mod ops;
 pub mod related_entities;
 pub(super) mod removal_buffer;
 pub mod replicated_archetypes;
@@ -62,6 +63,10 @@ use replication_messages::{
 use replication_query::ReplicationQuery;
 use server_tick::ServerTick;
 use visibility::client_visibility::ClientVisibility;
+
+#[cfg(feature = "op_counters")]
+pub use ops::ReplicationOps;
+use ops::{OpsParam, OpsSink, ReplicationOp};
 
 pub struct ServerPlugin {
     /// Schedule in which [`ServerTick`] is incremented.
@@ -134,6 +139,8 @@ impl Default for ServerPlugin {
 /// Can be disabled for client-only apps.
 impl Plugin for ServerPlugin {
     fn build(&self, app: &mut App) {
+        #[cfg(feature = "op_counters")]
+        app.init_resource::<ReplicationOps>();
         app.init_resource::<DespawnBuffer>()
             .init_resource::<RemovalBuffer>()
             .init_resource::<SerializedData>()
@@ -436,7 +443,9 @@ fn prepare_messages(
     mut related_entities: ResMut<RelatedEntities>,
     mut server_change_tick: ResMut<ServerChangeTick>,
     clients: Query<(&mut Updates, &mut Mutations)>,
+    mut ops: OpsParam,
 ) {
+    ops.begin_send_pass();
     **server_change_tick = change_tick.this_run();
     related_entities.rebuild_graphs();
 
@@ -458,6 +467,7 @@ fn collect_mappings(
         &mut ClientTicks,
         &mut ClientVisibility,
     )>,
+    mut ops: OpsParam,
 ) -> Result<()> {
     for (entity, signature) in entities {
         let hash = signature.hash();
@@ -467,7 +477,15 @@ fn collect_mappings(
             let Ok((_, mut message, ticks, visibility)) = clients.get_mut(client) else {
                 continue;
             };
-            if should_send_mapping(entity, &despawn_buffer, &registry, &visibility, &ticks) {
+            ops.record(ReplicationOp::PairEvaluation, 1);
+            if should_send_mapping(
+                entity,
+                &despawn_buffer,
+                &registry,
+                &visibility,
+                &ticks,
+                &mut ops,
+            ) {
                 trace!(
                     "writing mapping `{entity}` to 0x{hash:016x} dedicated for client `{client}`"
                 );
@@ -477,7 +495,15 @@ fn collect_mappings(
             }
         } else {
             for (client, mut message, ticks, visibility) in &mut clients {
-                if should_send_mapping(entity, &despawn_buffer, &registry, &visibility, &ticks) {
+                ops.record(ReplicationOp::PairEvaluation, 1);
+                if should_send_mapping(
+                    entity,
+                    &despawn_buffer,
+                    &registry,
+                    &visibility,
+                    &ticks,
+                    &mut ops,
+                ) {
                     trace!("writing mapping `{entity}` to 0x{hash:016x} for client `{client}`");
                     let mapping_range =
                         serialized.write_cached_mapping(&mut mapping_range, entity, hash)?;
@@ -496,8 +522,10 @@ fn should_send_mapping(
     registry: &FilterRegistry,
     visibility: &ClientVisibility,
     ticks: &ClientTicks,
+    ops: &mut OpsSink,
 ) -> bool {
     // Since despawns processed later, we need to explicitly check for them.
+    ops.record(ReplicationOp::VisibilityLookup, 1);
     if visibility
         .get(entity)
         .hides_entity(registry, ScopeLifetime::AfterFirstVisibility)
@@ -507,6 +535,7 @@ fn should_send_mapping(
     }
 
     // Check if the client already received the entity.
+    ops.record(ReplicationOp::ClientTicksLookup, 1);
     !ticks.entities.contains_key(&entity)
 }
 
@@ -524,6 +553,7 @@ fn collect_despawns(
         &mut DeferredUpdates,
         Has<Disabled>,
     )>,
+    mut ops: OpsParam,
 ) -> Result<()> {
     for (client, mut message, .., mut deferred, disabled) in &mut clients {
         if disabled {
@@ -548,6 +578,9 @@ fn collect_despawns(
             disabled,
         ) in &mut clients
         {
+            ops.record(ReplicationOp::PairEvaluation, 1);
+            ops.record(ReplicationOp::VisibilityLookup, 1);
+            ops.record(ReplicationOp::ClientTicksLookup, 1);
             let hidden_lifetime = visibility.get(entity).hidden_entity_lifetime(&registry);
             if ticks.entities.remove(&entity).is_some()
                 && hidden_lifetime.is_none_or(|l| l == ScopeLifetime::WhileVisible)
@@ -574,11 +607,13 @@ fn collect_despawns(
             continue;
         }
         for (entity, filter_mask) in visibility.iter_lost() {
+            ops.record(ReplicationOp::PairEvaluation, 1);
             // Skip visibility changes that hide only components.
             if !filter_mask.hides_entity(&registry, ScopeLifetime::WhileVisible) {
                 continue;
             }
 
+            ops.record(ReplicationOp::ClientTicksLookup, 1);
             if ticks.entities.remove(&entity).is_some() {
                 trace!("writing visibility lost for `{entity}` for client `{client}`");
                 let entity_range = serialized.write_entity(entity)?;
@@ -613,6 +648,7 @@ fn collect_removals(
         &mut DeferredUpdates,
         Has<Disabled>,
     )>,
+    mut ops: OpsParam,
 ) -> Result<()> {
     replicated_archetypes.update(archetypes, &rules, &receive_markers);
 
@@ -621,6 +657,8 @@ fn collect_removals(
             continue;
         }
         for (entity, fns_ids) in deferred.removals.drain() {
+            ops.record(ReplicationOp::PairEvaluation, 1);
+            ops.record(ReplicationOp::ClientTicksLookup, 1);
             if !ticks.entities.contains_key(&entity) {
                 // Despawned or lost visibility while the client was disabled.
                 continue;
@@ -648,6 +686,8 @@ fn collect_removals(
             let mut fns_id_range = None;
             for (client, mut message, mut ticks, visibility, mut deferred, disabled) in &mut clients
             {
+                ops.record(ReplicationOp::PairEvaluation, 1);
+                ops.record(ReplicationOp::VisibilityLookup, 1);
                 let hidden_lifetime = visibility
                     .get(entity)
                     .hidden_component_lifetime(&filter_registry, component_index);
@@ -655,6 +695,7 @@ fn collect_removals(
                     // Ignore hidden entities.
                     continue;
                 }
+                ops.record(ReplicationOp::ClientTicksLookup, 1);
 
                 // Only send removals for components that were previously sent
                 // because insertion and removal could happen during the same tick
@@ -690,10 +731,12 @@ fn collect_removals(
             continue;
         }
         for (entity, filter_mask) in visibility.drain_lost() {
+            ops.record(ReplicationOp::PairEvaluation, 1);
             if filter_mask.hides_entity(&filter_registry, ScopeLifetime::WhileVisible) {
                 // Was processed earlier during collecting despawns.
                 continue;
             }
+            ops.record(ReplicationOp::ClientTicksLookup, 1);
             let Some(entity_ticks) = ticks.entities.get_mut(&entity) else {
                 // The client didn't see this entity.
                 continue;
@@ -787,7 +830,7 @@ fn collect_changes(
     mut replicated_archetypes: ResMut<ReplicatedArchetypes>,
     mut serialized: ResMut<SerializedData>,
     mut removal_buffer: ResMut<RemovalBuffer>,
-    mut scan: ResMut<ReplicationScan>,
+    (mut scan, mut ops): (ResMut<ReplicationScan>, OpsParam),
     mut clients_cache: Local<Vec<ReplicationClient<'static>>>,
     mut clients_query: Query<(
         Entity,
@@ -842,12 +885,14 @@ fn collect_changes(
 
         let mut has_pending_replication = false;
         for entity in archetype.entities() {
+            ops.record(ReplicationOp::ScannedEntity, 1);
             if !needs_replication(
                 entity,
                 &component_storages,
                 &filter_registry,
                 **change_tick,
                 &clients,
+                &mut ops,
             ) {
                 continue;
             }
@@ -857,6 +902,8 @@ fn collect_changes(
             for (_, updates, mutations, client_ticks, _, visibility) in &mut clients {
                 updates.start_entity_changes();
                 mutations.start_entity();
+                ops.record(ReplicationOp::PairEvaluation, 1);
+                ops.record(ReplicationOp::ClientTicksLookup, 1);
 
                 // Insertions must bypass mutation priority to keep entity updates atomic.
                 // Detect them up front so component order can't cause mutations to be skipped.
@@ -866,6 +913,7 @@ fn collect_changes(
                             return false;
                         }
 
+                        ops.record(ReplicationOp::VisibilityLookup, 1);
                         let hidden_lifetime = visibility
                             .get(entity.id())
                             .hidden_component_lifetime(&filter_registry, component.component_index);
@@ -906,12 +954,15 @@ fn collect_changes(
                 for (client, updates, mutations, client_ticks, priority_map, visibility) in
                     &mut clients
                 {
+                    ops.record(ReplicationOp::PairEvaluation, 1);
+                    ops.record(ReplicationOp::VisibilityLookup, 1);
                     let hidden_lifetime = visibility
                         .get(entity.id())
                         .hidden_component_lifetime(&filter_registry, component_index);
                     if hidden_lifetime == Some(ScopeLifetime::WhileVisible) {
                         continue;
                     }
+                    ops.record(ReplicationOp::ClientTicksLookup, 1);
 
                     let entity_ticks = client_ticks.entities.get(&entity.id());
                     let new_for_client = entity_ticks.is_none();
@@ -956,6 +1007,10 @@ fn collect_changes(
 
                             let diff_cursor = entity_ticks.diff_cursor(component_index);
                             let component_range = if diff_cursor.is_none() {
+                                ops.record(
+                                    ReplicationOp::SnapshotSerialization,
+                                    usize::from(cached_component.is_none()),
+                                );
                                 // Cache only full component snapshots.
                                 serialized.write_cached_component(
                                     &mut ctx,
@@ -964,6 +1019,7 @@ fn collect_changes(
                                 )?
                             } else {
                                 ctx.diff_cursor = diff_cursor;
+                                ops.record(ReplicationOp::DiffSerialization, 1);
                                 serialized.write_component(&mut ctx, &mut component)?
                             };
                             if let Some(cursor) = ctx.diff_cursor.take() {
@@ -985,6 +1041,10 @@ fn collect_changes(
                                 serialized.write_cached_entity(&mut entity_range, entity.id())?;
                             updates.add_changed_entity(entity_range);
                         }
+                        ops.record(
+                            ReplicationOp::SnapshotSerialization,
+                            usize::from(cached_component.is_none()),
+                        );
                         let component_range = serialized.write_cached_component(
                             &mut ctx,
                             &mut cached_component,
@@ -1000,12 +1060,15 @@ fn collect_changes(
             }
 
             for (client, updates, mutations, ticks, _, visibility) in &mut clients {
+                ops.record(ReplicationOp::PairEvaluation, 1);
+                ops.record(ReplicationOp::VisibilityLookup, 1);
                 let hidden_lifetime = visibility
                     .get(entity.id())
                     .hidden_entity_lifetime(&filter_registry);
                 if hidden_lifetime == Some(ScopeLifetime::WhileVisible) {
                     continue;
                 }
+                ops.record(ReplicationOp::ClientTicksLookup, 1);
 
                 let entity_ticks = ticks.entities.entry(entity.id());
                 let new_for_client = matches!(entity_ticks, Entry::Vacant(_));
@@ -1088,15 +1151,19 @@ fn needs_replication(
     filter_registry: &FilterRegistry,
     change_tick: Tick,
     clients: &[ReplicationClient<'_>],
+    ops: &mut OpsSink,
 ) -> bool {
     clients
         .iter()
         .any(|(_, _, _, client_ticks, _, visibility)| {
+            ops.record(ReplicationOp::PairEvaluation, 1);
+            ops.record(ReplicationOp::VisibilityLookup, 1);
             let hidden = visibility.get(entity.id());
             if !hidden.is_empty() {
                 return hidden.hidden_entity_lifetime(filter_registry)
                     != Some(ScopeLifetime::WhileVisible);
             }
+            ops.record(ReplicationOp::ClientTicksLookup, 1);
             let Some(entity_ticks) = client_ticks.entities.get(&entity.id()) else {
                 return true;
             };

@@ -6,7 +6,10 @@ use bevy::prelude::*;
 use log::debug;
 
 use crate::{
-    server::allow_disabling::AllowDisabling,
+    server::{
+        allow_disabling::AllowDisabling,
+        ops::{OpsParam, ReplicationOp},
+    },
     shared::replication::{
         registry::ReplicationRegistry,
         visibility::{FilterScope, VisibilityFilter},
@@ -101,6 +104,10 @@ impl AppVisibilityExt for App {
                 })
             });
 
+        // The observers count filter evaluations, also in apps without `ServerPlugin`.
+        #[cfg(feature = "op_counters")]
+        self.init_resource::<super::ReplicationOps>();
+
         self.add_observer(update_for_new_clients::<F>)
             .add_observer(on_insert::<F>)
             .add_observer(on_client_insert::<F>)
@@ -114,10 +121,12 @@ fn update_for_new_clients<F: VisibilityFilter>(
     registry: Res<FilterRegistry>,
     mut clients: Query<(&mut ClientVisibility, Option<&F::ClientComponent>), AllowDisabling>,
     entities: Query<(Entity, &F), (Without<ClientVisibility>, AllowDisabling)>,
+    mut ops: OpsParam,
 ) {
     if let Ok((mut visibility, client_component)) = clients.get_mut(insert.entity) {
         let bit = registry.bit::<F>();
         for (entity, component) in &entities {
+            ops.record(ReplicationOp::IsVisibleCall, 1);
             let visible = component.is_visible(insert.entity, client_component);
             debug!(
                 "evaluating `{}` for new client `{}` for entity `{entity}` to `{visible}`",
@@ -137,6 +146,7 @@ fn on_insert<F: VisibilityFilter>(
         (Entity, Option<&F::ClientComponent>, &mut ClientVisibility),
         AllowDisabling,
     >,
+    mut ops: OpsParam,
 ) {
     // `F` and `F::ClientComponent` could be the same,
     // so we need to ensure that it was not inserted into a client
@@ -147,6 +157,7 @@ fn on_insert<F: VisibilityFilter>(
     let bit = registry.bit::<F>();
     let (entity, component) = entities.get(insert.entity).unwrap();
     for (client, client_component, mut visibility) in &mut clients {
+        ops.record(ReplicationOp::IsVisibleCall, 1);
         let visible = component.is_visible(client, client_component);
         debug!(
             "evaluating inserted `{}` to entity `{entity}` for client `{client}` to `{visible}`",
@@ -161,6 +172,7 @@ fn on_client_insert<F: VisibilityFilter>(
     registry: Res<FilterRegistry>,
     mut clients: Query<(&F::ClientComponent, &mut ClientVisibility), AllowDisabling>,
     entities: Query<(Entity, &F), (Without<ClientVisibility>, AllowDisabling)>,
+    mut ops: OpsParam,
 ) {
     let Ok((client_component, mut visibility)) = clients.get_mut(insert.entity) else {
         return;
@@ -168,6 +180,7 @@ fn on_client_insert<F: VisibilityFilter>(
 
     let bit = registry.bit::<F>();
     for (entity, component) in &entities {
+        ops.record(ReplicationOp::IsVisibleCall, 1);
         let visible = component.is_visible(insert.entity, Some(client_component));
         debug!(
             "evaluating inserted `{}` to client `{}` for entity `{entity}` to `{visible}`",
@@ -212,6 +225,7 @@ fn on_client_remove<F: VisibilityFilter>(
     registry: Res<FilterRegistry>,
     mut clients: Query<&mut ClientVisibility, AllowDisabling>,
     entities: Query<(Entity, &F), (Without<ClientVisibility>, AllowDisabling)>,
+    mut ops: OpsParam,
 ) {
     let Ok(mut visibility) = clients.get_mut(remove.entity) else {
         return;
@@ -226,6 +240,7 @@ fn on_client_remove<F: VisibilityFilter>(
 
     let bit = registry.bit::<F>();
     for (entity, component) in &entities {
+        ops.record(ReplicationOp::IsVisibleCall, 1);
         let visible = component.is_visible(remove.entity, None);
         debug!(
             "evaluating removed `{}` from client `{}` for entity `{entity}` to `{visible}`",
