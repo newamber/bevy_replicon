@@ -81,6 +81,12 @@ pub(crate) struct Updates {
 }
 
 impl Updates {
+    /// Returns the number of entity mappings added since the last clear.
+    #[cfg(test)]
+    pub(crate) fn mappings_len(&self) -> usize {
+        self.mappings_len
+    }
+
     pub(crate) fn add_mapping(&mut self, mappings: Range<usize>) {
         self.mappings_len += 1;
         if let Some(last) = self.mappings.last_mut() {

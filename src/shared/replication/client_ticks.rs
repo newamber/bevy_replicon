@@ -27,7 +27,10 @@ pub(crate) struct ClientTicks {
     ///
     /// Used to track what the client has acknowledged as accepted and retained. With client-side
     /// deferred application, this can be newer than the state already applied to its world.
-    pub(crate) entities: EntityHashMap<EntityTicks>,
+    ///
+    /// The server keeps a reverse index of this map (`EntityHolders`), so entries are added and
+    /// removed only through [`Self::insert_held`] and [`Self::remove_held`].
+    entities: EntityHashMap<EntityTicks>,
 
     /// The last tick in which a replicated entity had an insertion, removal, or gained/lost a component from the
     /// perspective of the client.
@@ -46,6 +49,45 @@ pub(crate) struct ClientTicks {
 }
 
 impl ClientTicks {
+    /// Returns the ticks of an entity the client holds.
+    pub(crate) fn entity_ticks(&self, entity: Entity) -> Option<&EntityTicks> {
+        self.entities.get(&entity)
+    }
+
+    /// Returns the mutable ticks of an entity the client holds.
+    pub(crate) fn entity_ticks_mut(&mut self, entity: Entity) -> Option<&mut EntityTicks> {
+        self.entities.get_mut(&entity)
+    }
+
+    /// Returns whether the client holds the entity.
+    pub(crate) fn holds(&self, entity: Entity) -> bool {
+        self.entities.contains_key(&entity)
+    }
+
+    /// Returns all entities the client holds.
+    pub(crate) fn held_entities(&self) -> impl Iterator<Item = Entity> {
+        self.entities.keys().copied()
+    }
+
+    /// Returns the mutable ticks of all entities the client holds.
+    pub(crate) fn entity_ticks_iter_mut(&mut self) -> impl Iterator<Item = &mut EntityTicks> {
+        self.entities.values_mut()
+    }
+
+    /// Starts holding an entity.
+    ///
+    /// Only called by `EntityHolders::hold`, which records the holder in the reverse index.
+    pub(crate) fn insert_held(&mut self, entity: Entity, ticks: EntityTicks) -> &mut EntityTicks {
+        self.entities.entry(entity).insert(ticks).into_mut()
+    }
+
+    /// Stops holding an entity.
+    ///
+    /// Only called by `EntityHolders::release`, which drops the holder from the reverse index.
+    pub(crate) fn remove_held(&mut self, entity: Entity) -> Option<EntityTicks> {
+        self.entities.remove(&entity)
+    }
+
     /// Allocates a new index for update message.
     ///
     /// The message later needs to be registered via [`Self::register_update_message`].
@@ -71,7 +113,7 @@ impl ClientTicks {
         };
 
         for info in mutate_info.entities {
-            let Some(entity_ticks) = self.entities.get_mut(&info.entity) else {
+            let Some(entity_ticks) = self.entity_ticks_mut(info.entity) else {
                 // We ignore missing entities, since they were probably despawned.
                 continue;
             };

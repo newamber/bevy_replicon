@@ -15,6 +15,7 @@ pub(crate) enum ReplicationOp {
     DiffSerialization,
     ScannedEntity,
     IsVisibleCall,
+    DenyEntryCleanup,
 }
 
 /// Operation counts of the last server send pass ([`ServerSystems::Send`](super::ServerSystems::Send)).
@@ -46,6 +47,9 @@ pub struct ReplicationOps {
     pub scanned_entities: u64,
     /// `VisibilityFilter::is_visible` calls since the previous send pass.
     pub is_visible_calls: u64,
+    /// Clients visited to clear visibility and priority entries for a despawned entity that
+    /// some client may have hidden; not counted as pair evaluations.
+    pub deny_entry_cleanups: u64,
     pending_is_visible_calls: u64,
 }
 
@@ -71,6 +75,7 @@ impl ReplicationOps {
             ReplicationOp::DiffSerialization => &mut self.diff_serializations,
             ReplicationOp::ScannedEntity => &mut self.scanned_entities,
             ReplicationOp::IsVisibleCall => &mut self.pending_is_visible_calls,
+            ReplicationOp::DenyEntryCleanup => &mut self.deny_entry_cleanups,
         };
         *counter += count;
     }

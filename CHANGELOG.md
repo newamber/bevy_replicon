@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `op_counters` feature with `server::ReplicationOps` resource that counts the operations of each send pass. Development-only, the crate fails to compile with it when `debug_assertions` are disabled.
 
+### Changed
+
+- Visit only the clients that hold an entity when collecting despawns and cleaning up unreplicated entities.
+- Send signature mappings together with the first send of an entity to a client instead of checking every client on every send pass.
+
 ## [0.45.8] - 2026-11-24
 
 ### Fixed

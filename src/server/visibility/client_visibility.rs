@@ -30,6 +30,11 @@ pub struct ClientVisibility {
     ///
     /// Their archetypes can't take the archetype fast path
     pub(crate) changed: EntityHashSet,
+
+    /// Entities that got a hidden entry since the server last collected them into
+    /// [`MayHaveDenyEntries`](super::MayHaveDenyEntries), which tells despawn cleanup to clear
+    /// entries of non-holders too.
+    new_hidden: EntityHashSet,
 }
 
 impl ClientVisibility {
@@ -43,11 +48,22 @@ impl ClientVisibility {
         self.lost.drain()
     }
 
+    /// Returns whether any entity got a hidden entry since the last [`Self::drain_new_hidden`].
+    pub(crate) fn has_new_hidden(&self) -> bool {
+        !self.new_hidden.is_empty()
+    }
+
+    /// Clears the entities that got a hidden entry, returning them as an iterator.
+    pub(crate) fn drain_new_hidden(&mut self) -> impl Iterator<Item = Entity> {
+        self.new_hidden.drain()
+    }
+
     /// Removes a despawned entity tracked by this client.
     pub(crate) fn remove_despawned(&mut self, entity: Entity) {
         self.hidden.remove(&entity);
         self.lost.remove(&entity);
         self.changed.remove(&entity);
+        self.new_hidden.remove(&entity);
     }
 
     /**
@@ -169,7 +185,13 @@ impl ClientVisibility {
                 }
             }
         } else {
-            let mask = self.hidden.entry(entity).or_default();
+            let mask = match self.hidden.entry(entity) {
+                Entry::Occupied(mask) => mask.into_mut(),
+                Entry::Vacant(mask) => {
+                    self.new_hidden.insert(entity);
+                    mask.insert(Default::default())
+                }
+            };
             if !mask.contains(bit) {
                 self.changed.insert(entity);
                 mask.insert(bit);

@@ -18,6 +18,17 @@ use crate::{
 use client_visibility::ClientVisibility;
 use registry::FilterRegistry;
 
+/// Entities that may have a deny entry in some client's [`ClientVisibility`].
+///
+/// Collected from all clients at the start of each send pass and dropped when the entity is
+/// despawned. Despawn cleanup clears the visibility and priority entries of every client only
+/// for these entities; for the rest it visits only the clients that hold the entity. An entity
+/// that becomes visible again stays marked until it despawns, so the set errs on the side of a
+/// full cleanup. Non-replicated entities hidden through [`ClientVisibility::set`] stay marked, like
+/// their entries in [`ClientVisibility`].
+#[derive(Resource, Default, Deref, DerefMut)]
+pub(crate) struct MayHaveDenyEntries(bevy::ecs::entity::EntityHashSet);
+
 /// Remote visibility functions for [`App`].
 pub trait AppVisibilityExt {
     /**

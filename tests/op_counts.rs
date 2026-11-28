@@ -1,9 +1,12 @@
 //! Deterministic operation counts of the server send pass (`op_counters` feature).
 //!
-//! These tests pin the current cost shape of replication collection: every collection loop visits every connected client for
-//! every replicated entity it looks at, so `(entity, client)` pair evaluations grow with
-//! `entities * clients` even when each client sees only a fixed window of entities. A change that
-//! reduces these numbers updates the expected values along with it.
+//! These tests pin the current cost shape of replication collection. Despawn cleanup visits only the clients holding the
+//! entity and signature mappings are written when an entity is first sent to a client, so
+//! neither costs pairs for entities a client doesn't hold. The other collection loops still
+//! visit every connected client for every replicated entity they look at, so their
+//! `(entity, client)` pair evaluations grow with `entities * clients` even when each client
+//! sees only a fixed window of entities. A change that reduces these numbers
+//! updates the expected values along with it.
 
 use bevy::{ecs::entity_disabling::Disabled, prelude::*, state::app::StatesPlugin};
 use bevy_replicon::{
@@ -151,23 +154,46 @@ fn signature_mappings() {
         .spawn((Replicated, Signature::from(0).for_client(client0)));
     app.world_mut().spawn((Replicated, Signature::from(1)));
 
-    // First pass: `collect_mappings` checks 1 dedicated + 3 broadcast pairs, and
-    // `collect_changes` replicates both empty entities to all 3 clients (`1 + 3 + 3` each).
+    // First pass: `collect_changes` replicates both empty entities to all 3 clients
+    // (`1 + 3 + 3` each) and writes the mappings while sending them, without extra pairs.
     app.update();
     let ops = *app.world().resource::<ReplicationOps>();
     assert_eq!(ops.scanned_entities, 2);
-    assert_eq!(ops.pair_evaluations, 4 + 2 * (1 + 3 + 3));
-    assert_eq!(ops.visibility_lookups, 4 + 2 * (1 + 3));
-    assert_eq!(ops.client_ticks_lookups, 4 + 2 * (1 + 3 + 3));
+    assert_eq!(ops.pair_evaluations, 2 * (1 + 3 + 3));
+    assert_eq!(ops.visibility_lookups, 2 * (1 + 3));
+    assert_eq!(ops.client_ticks_lookups, 2 * (1 + 3 + 3));
 
-    // Unchanged pass: `collect_changes` skips the archetype, while `collect_mappings` still
-    // evaluates every `Signature` entity against its target client(s).
+    // Unchanged pass: `collect_changes` skips the archetype, and nothing else visits the
+    // `Signature` entities.
     app.update();
     let ops = *app.world().resource::<ReplicationOps>();
     assert_eq!(ops.scanned_entities, 0);
-    assert_eq!(ops.pair_evaluations, 4);
-    assert_eq!(ops.visibility_lookups, 4);
-    assert_eq!(ops.client_ticks_lookups, 4);
+    assert_eq!(ops.pair_evaluations, 0);
+    assert_eq!(ops.visibility_lookups, 0);
+    assert_eq!(ops.client_ticks_lookups, 0);
+}
+
+#[test]
+fn static_signatures_skip_mappings() {
+    let mut app = server_app();
+    let client0 = app
+        .world_mut()
+        .spawn(ConnectedClient { max_size: 1200 })
+        .id();
+    for _ in 1..3 {
+        app.world_mut().spawn(ConnectedClient { max_size: 1200 });
+    }
+    app.world_mut()
+        .spawn((Replicated, Signature::from(0).for_client(client0)));
+    app.world_mut().spawn((Replicated, Signature::from(1)));
+    app.update();
+
+    // Mappings are written only when an entity is first sent to a client.
+    for _ in 0..10 {
+        app.update();
+        let ops = *app.world().resource::<ReplicationOps>();
+        assert_eq!(ops.pair_evaluations, 0);
+    }
 }
 
 #[test]
@@ -194,6 +220,100 @@ fn despawn_and_component_removal() {
     assert_eq!(ops.pair_evaluations, 3 + 3 + (1 + 3 + 3));
     assert_eq!(ops.visibility_lookups, 3 + 3 + (1 + 3));
     assert_eq!(ops.client_ticks_lookups, 3 + 3 + (1 + 3 + 3));
+    // Nobody hid `despawned`, so the deny entry cleanup over all clients doesn't run.
+    assert_eq!(ops.deny_entry_cleanups, 0);
+}
+
+#[test]
+fn despawn_visits_holders_only() {
+    let mut app = server_app();
+    let bit = app
+        .world_mut()
+        .resource_scope(|world, mut filter_registry: Mut<FilterRegistry>| {
+            world.resource_scope(|world, mut registry: Mut<ReplicationRegistry>| {
+                filter_registry.register_scope::<Entity>(
+                    world,
+                    &mut registry,
+                    ScopeLifetime::WhileVisible,
+                )
+            })
+        });
+    let entity = app.world_mut().spawn((Replicated, Value(0))).id();
+    for client_index in 0..100 {
+        let mut visibility = ClientVisibility::default();
+        visibility.set(entity, bit, client_index < 3);
+        app.world_mut()
+            .spawn((ConnectedClient { max_size: 1200 }, visibility));
+    }
+    app.update();
+
+    app.world_mut().despawn(entity);
+    app.update();
+    let ops = *app.world().resource::<ReplicationOps>();
+    // `collect_despawns` evaluates only the 3 holders.
+    assert_eq!(ops.pair_evaluations, 3);
+    assert_eq!(ops.visibility_lookups, 3);
+    assert_eq!(ops.client_ticks_lookups, 3);
+    // The 97 clients that hide the entity still have deny entries, so the cleanup visits all
+    // 100 clients.
+    assert_eq!(ops.deny_entry_cleanups, 100);
+}
+
+#[test]
+fn despawn_without_client_visibility_visits_holders_only() {
+    let mut app = server_app();
+    let bit = app
+        .world_mut()
+        .resource_scope(|world, mut filter_registry: Mut<FilterRegistry>| {
+            world.resource_scope(|world, mut registry: Mut<ReplicationRegistry>| {
+                filter_registry.register_scope::<Entity>(
+                    world,
+                    &mut registry,
+                    ScopeLifetime::WhileVisible,
+                )
+            })
+        });
+    let entity = app.world_mut().spawn((Replicated, Value(0))).id();
+    let clients: Vec<_> = (0..100)
+        .map(|client_index| {
+            let mut visibility = ClientVisibility::default();
+            visibility.set(entity, bit, client_index < 3);
+            app.world_mut()
+                .spawn((ConnectedClient { max_size: 1200 }, visibility))
+                .id()
+        })
+        .collect();
+    app.update();
+
+    for &client in clients[0..2].iter().chain(&clients[3..53]) {
+        app.world_mut()
+            .entity_mut(client)
+            .remove::<ClientVisibility>();
+    }
+    app.world_mut().despawn(entity);
+    app.update();
+
+    let ops = *app.world().resource::<ReplicationOps>();
+    // `collect_despawns` evaluates only the 3 holders, looks up visibility only on the 1 with
+    // `ClientVisibility`, releases ticks on all 3, and skips the 52 clients without
+    // `ClientVisibility` during deny cleanup.
+    assert_eq!(ops.pair_evaluations, 3);
+    assert_eq!(ops.visibility_lookups, 1);
+    assert_eq!(ops.client_ticks_lookups, 3);
+    assert_eq!(ops.deny_entry_cleanups, 48);
+
+    for &client in &clients[0..2] {
+        app.world_mut()
+            .entity_mut(client)
+            .insert(ClientVisibility::default());
+    }
+    app.update();
+
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 0);
+    assert_eq!(ops.visibility_lookups, 0);
+    assert_eq!(ops.client_ticks_lookups, 0);
+    assert_eq!(ops.deny_entry_cleanups, 0);
 }
 
 #[test]
