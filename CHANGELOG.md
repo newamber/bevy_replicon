@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `op_counters` feature with `server::ReplicationOps` resource that counts the operations of each send pass. Development-only, the crate fails to compile with it when `debug_assertions` are disabled.
 - `VisibilityWriter` system param to attach visibility bits to an entity and grant or revoke them per client.
 - `VisibilityGrants` resource that stores visibility as per-entity allow lists.
+- `pass_spans` feature that wraps the phases of `collect_changes` in `tracing` spans. Development-only, the crate fails to compile with it when `debug_assertions` are disabled.
+- `ReplicationOps::counters` to read all operation counters as name and value pairs.
 
 ### Changed
 

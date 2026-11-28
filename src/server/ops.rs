@@ -154,6 +154,42 @@ impl ReplicationOps {
         self.pending_is_visible_calls += pending_is_visible_calls;
         self.pending_grant_writes += pending_grant_writes;
     }
+
+    /// The pass's counters as `(name, count)` pairs for metrics export, in field order.
+    /// The `pending_*` fields are between-pass accumulators and are not exported.
+    ///
+    /// Destructures without `..`, so a new counter field does not compile until it is
+    /// named here too.
+    pub fn counters(&self) -> [(&'static str, u64); 11] {
+        let Self {
+            pair_evaluations,
+            visibility_lookups,
+            client_ticks_lookups,
+            snapshot_serializations,
+            diff_serializations,
+            scanned_entities,
+            is_visible_calls,
+            grant_cleanups,
+            grant_writes,
+            plan_shards,
+            outside_pass_holders,
+            pending_is_visible_calls: _,
+            pending_grant_writes: _,
+        } = *self;
+        [
+            ("pair_evaluations", pair_evaluations),
+            ("visibility_lookups", visibility_lookups),
+            ("client_ticks_lookups", client_ticks_lookups),
+            ("snapshot_serializations", snapshot_serializations),
+            ("diff_serializations", diff_serializations),
+            ("scanned_entities", scanned_entities),
+            ("is_visible_calls", is_visible_calls),
+            ("grant_cleanups", grant_cleanups),
+            ("grant_writes", grant_writes),
+            ("plan_shards", plan_shards),
+            ("outside_pass_holders", outside_pass_holders),
+        ]
+    }
 }
 
 /// Counter sink used without the `op_counters` feature.

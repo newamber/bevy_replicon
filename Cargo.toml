@@ -45,6 +45,7 @@ postcard = { version = "1.1", default-features = false, features = [
 ] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 deterministic-hash = "1.0.2"
+tracing = { version = "0.1", default-features = false, optional = true }
 
 [target.'cfg(not(all(target_has_atomic = "8", target_has_atomic = "16", target_has_atomic = "32", target_has_atomic = "64", target_has_atomic = "ptr")))'.dependencies]
 bytes = { version = "1.10", default-features = false, features = [
@@ -58,6 +59,8 @@ bevy = { version = "0.20", default-features = false, features = [
   "serialize",
 ] }
 test-log = "0.2"
+# `std` for `Dispatch` and `with_default`, used to record spans in tests.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 bevy = { version = "0.20", default-features = false, features = [
@@ -90,6 +93,10 @@ scene = ["bevy/bevy_world_serialization"]
 # Count operations of the server send pass in `server::ReplicationOps`.
 # Development-only, rejected in builds without `debug_assertions`.
 op_counters = ["server"]
+
+# Wrap phases of the server send pass in `tracing` spans.
+# Development-only, rejected in builds without `debug_assertions`.
+pass_spans = ["server", "dep:tracing"]
 
 [[bench]]
 name = "replication"
@@ -142,6 +149,10 @@ required-features = ["client", "server"]
 [[test]]
 name = "op_counts"
 required-features = ["client", "server", "op_counters"]
+
+[[test]]
+name = "pass_spans"
+required-features = ["client", "server", "pass_spans"]
 
 [[test]]
 name = "removal"

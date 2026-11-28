@@ -747,6 +747,12 @@ compile_error!(
     "the `op_counters` feature is development-only and must not be enabled in release builds"
 );
 
+// Send-pass phase spans are a development-only measurement aid; keep them out of release builds.
+#[cfg(all(feature = "pass_spans", not(debug_assertions)))]
+compile_error!(
+    "the `pass_spans` feature is development-only and must not be enabled in release builds"
+);
+
 #[cfg(feature = "client")]
 pub mod client;
 pub mod compact_entity;

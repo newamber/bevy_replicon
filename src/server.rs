@@ -8,6 +8,7 @@ pub mod replicated_archetypes;
 pub(super) mod replication_messages;
 mod replication_query;
 pub mod server_tick;
+mod spans;
 mod tick_changes;
 pub mod visibility;
 
@@ -76,6 +77,7 @@ use visibility::{
 use ops::{OpsParam, OpsSink, PlanShardsParam, ReplicationOp, forced_shards};
 #[cfg(feature = "op_counters")]
 pub use ops::{PlanShards, ReplicationOps};
+use spans::{PassPhase, pass_span};
 
 pub struct ServerPlugin {
     /// Schedule in which [`ServerTick`] is incremented.
@@ -954,6 +956,7 @@ fn collect_changes(
     ),
 ) -> Result<()> {
     let mut tracked = tracked;
+    let scan_span = pass_span(PassPhase::Scan);
     replicated_archetypes.update(archetypes, &rules, &receive_markers);
     removal_buffer.clear();
 
@@ -1000,7 +1003,9 @@ fn collect_changes(
             changes.changed.push(entity.id());
         }
     }
+    scan_span.exit();
 
+    let sources_span = pass_span(PassPhase::Sources);
     // Entities re-entering replication may still be held from before they left: the
     // scan never saw changes made while they were un-replicated. Drain `pending_release`
     // so stale holdings are released once per re-entry. `collect_removals` already ran,
@@ -1096,6 +1101,9 @@ fn collect_changes(
         slots: &slots,
         client_indices: &client_indices,
     };
+    sources_span.exit();
+
+    let plan_span = pass_span(PassPhase::Plan);
     let pool = ComputeTaskPool::try_get().map(|pool| &**pool);
     let forced = forced_shards(&plan_shards);
     debug_assert!(
@@ -1116,6 +1124,7 @@ fn collect_changes(
     drop(pass_items);
 
     changes.end_pass(**change_tick);
+    plan_span.exit();
 
     // Planning and serialization run inside one system, so planned entities, archetypes,
     // and components cannot change in between.
@@ -1731,6 +1740,7 @@ fn serialize_changes(
     entity_order: &mut Vec<Entity>,
     failed_entities: &mut EntityHashSet,
 ) -> Result<()> {
+    let collect_span = pass_span(PassPhase::SerializeCollect);
     serialized.write_cached_tick(server_tick)?;
     planned_entities.clear();
     entity_order.clear();
@@ -1750,7 +1760,9 @@ fn serialize_changes(
             }
         }
     }
+    collect_span.exit();
 
+    let write_span = pass_span(PassPhase::SerializeWrite);
     let mut first_err = None;
     let mut component_storages: SmallVec<[ComponentMetadata; 8]> = SmallVec::new();
     for &entity in entity_order.iter() {
@@ -1839,8 +1851,10 @@ fn serialize_changes(
             updates.discard_entities(failed_entities, &mut pending.entities);
             mutations.discard_entities(failed_entities, &mut pending.entities);
         }
+        write_span.exit();
         return Err(err);
     }
+    write_span.exit();
 
     Ok(())
 }
