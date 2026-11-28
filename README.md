@@ -1,3 +1,69 @@
+> [!NOTE]
+> **About this fork**
+>
+> This fork changes how the server collects and sends replication changes, so that one server can keep
+> a steady tick rate with a few thousand connected clients. It is published as a reference for anyone
+> who runs into the same problem. **We will not open pull requests from it** (see below).
+>
+> **Background.** Upstream replicon decides, for every changed entity, whether each connected client
+> should receive it. That design is simple and correct, and it is a good fit for the common case of
+> tens or a few hundred clients. In our server, where each client only sees the entities around it,
+> the per-pass cost still grew with *all* clients times *all* changed entities, and above roughly a
+> thousand clients the send pass took longer than the tick. This is tracked upstream in
+> [#799](https://github.com/simgine/bevy_replicon/issues/799).
+>
+> **What the fork changes** (server side only; the client is unchanged):
+>
+> - Work is driven by what changed: each pass starts from changed, spawned and despawned entities and
+>   visits only the clients that hold or can see them, instead of every client.
+> - Each replicated entity keeps the list of clients that hold it, which replaces per-client scans
+>   for despawns, removals and cleanup.
+> - An allow-list visibility scope (`VisibilityWriter`): the application grants
+>   and revokes visibility per (entity, client) incrementally, for example from a spatial grid, so
+>   visibility no longer has to be evaluated against every client.
+> - Planning, serialization and packing are separate stages; component snapshots and diffs are
+>   serialized once per entity and shared by every client that needs them.
+> - Planning is sharded by client and runs on the compute task pool.
+> - Development-only operation counters and per-stage spans (`op_counters`, `pass_spans`) to measure
+>   the above; builds without debug assertions reject them.
+>
+> **API changes.** `ClientVisibility::set` still works, but its writes are queued and applied at the
+> start of `ServerSystems::Send`; `ClientVisibility::get` is deprecated and returns an empty mask,
+> because visibility is now stored per entity. New public items: the `server::visibility::grants`
+> module (`VisibilityGrants`, `VisibilityWriter`, `VisibilityWrite`, `VisibilityWriteQueue`), the
+> `apply_visibility_writes` system, the `PlanShards` resource, and the development-only
+> `ReplicationOps` counters behind the features above.
+>
+> **How we measured.** A headless game server with a 20 Hz fixed tick, and simulated clients that
+> log in, walk, fight and idle over UDP (lightyear 0.31 transport), all on one machine: a Mac mini
+> (Mac16,10, Apple M4, 10 cores, 16 GB) on macOS 27.2 (26B123), rustc 1.100, Bevy 0.20.1, upstream
+> replicon 0.45.7 against this fork (the fork is based on 0.45.8, which only adds a client-side fix,
+> [#798](https://github.com/simgine/bevy_replicon/pull/798)). Server and simulated clients share the machine, so the clients'
+> own CPU use (about 1.5 cores at 1000 clients) is part of the setup. Each run lasts 180 s
+> and is read over its steady window. The two sides alternate in the same session on an otherwise idle
+> machine. Every side is built from its own commit. Timings come from release builds; per-system
+> numbers come from `tracing` spans and Tracy captures. The "before" side is upstream 0.45.7 with the
+> server's earlier visibility code; the "after" side is this fork plus the matching visibility code on
+> the server, so the gains are for the two together.
+>
+> | Clients | Measure | Upstream 0.45.7 | This fork |
+> |---|---|---|---|
+> | 500 | Average frame time | 18.4 ms | 2.9 ms |
+> | 500 | Server main thread busy | 92% | 41% |
+> | 1000 | Ticks per second (target 20) | 15.5 | 20.0 |
+> | 1000 | Average frame time | 321 ms | 14.1 ms |
+> | 1000 | `collect_changes` per pass | 248 ms | 20 ms |
+> | 1000 | Server memory (RSS) | 373 MiB | 287 MiB |
+> | 2000 | Ticks per second (target 20) | not sustained | 20.0 |
+>
+> **Authorship and contributions.** Most of the ideas behind these changes were worked out by the
+> maintainer of this fork. Because of limited time, the implementation was written mainly by Claude
+> (an AI model by Anthropic) under the maintainer's direction and review. The Bevy community asks that
+> AI-generated work not be submitted upstream, so we will not open pull requests from this fork and do
+> not want to add review load for the upstream maintainers. If you hit the same problem, you are welcome
+> to read and borrow from the changes here, and please follow
+> [#799](https://github.com/simgine/bevy_replicon/issues/799) for upstream progress.
+
 # Bevy Replicon
 
 [![crates.io](https://img.shields.io/crates/v/bevy_replicon)](https://crates.io/crates/bevy_replicon)
