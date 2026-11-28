@@ -829,6 +829,9 @@ fn collect_removals(
     }
 }
 
+/// Sentinel stored in `positions` for a slot without a client in the current send pass.
+const OUTSIDE_PASS: u32 = u32::MAX;
+
 /// Plans and serializes component changes from this tick into update and mutate messages since the last entity tick.
 ///
 /// Instead of testing every replicated entity against every client, the pass enumerates
@@ -876,19 +879,21 @@ fn collect_changes(
     ),
     mut clients: Query<ClientData>,
     (
-        mut client_buffer,
         mut indices_buffer,
         mut entities_buffer,
         mut pending_buffer,
+        mut positions,
+        mut sources,
         mut seen,
         mut planned_entities,
         mut entity_order,
         mut failed_entities,
     ): (
-        Local<Vec<Entity>>,
         Local<Vec<ClientIndex>>,
         Local<Vec<Entity>>,
         Local<Vec<Entity>>,
+        Local<Vec<u32>>,
+        Local<Vec<SourceEntity>>,
         Local<EntityHashSet>,
         Local<EntityHashMap<SmallVec<[ComponentRef; 4]>>>,
         Local<Vec<Entity>>,
@@ -951,7 +956,7 @@ fn collect_changes(
         // Highest index first, so each release removes the last holder.
         indices_buffer.extend(holders.get(entity).iter().rev());
         for index in indices_buffer.drain(..) {
-            let Ok((_, _, _, mut ticks, _, _, _)) = clients.get_mut(slots.client(index)) else {
+            let Ok((_, _, _, mut ticks, _, _, _, _)) = clients.get_mut(slots.client(index)) else {
                 continue;
             };
             holders.release(&mut ticks, index, entity);
@@ -973,14 +978,18 @@ fn collect_changes(
         ops: &mut ops,
     };
 
-    client_buffer.clear();
-    client_buffer.extend(clients.iter().map(|(client, ..)| client));
+    let mut pass_items: Vec<_> = clients.iter_mut().collect();
+    pass_items.sort_unstable_by_key(|item| *item.7);
+
+    positions.clear();
+    positions.resize(slots.slot_count(), OUTSIDE_PASS);
+    for (pos, item) in pass_items.iter().enumerate() {
+        positions[item.7.as_usize()] = pos as u32;
+    }
 
     // Per-client sources: re-evaluations, visibility changes, and unacknowledged mutations.
-    for &client_entity in client_buffer.iter() {
-        let Some(mut pass) = clients.get_mut(client_entity).ok().map(ClientPass::new) else {
-            continue;
-        };
+    for item in &mut pass_items {
+        let mut pass = ClientPass::new(item);
         collect_client_sources(
             &mut ctx,
             &signatures,
@@ -992,56 +1001,71 @@ fn collect_changes(
 
     // Per-entity sources: changed and structural entities against their holders, and new
     // entities against all clients in the pass.
-    seen.clear();
-    for entity in changes
-        .changed
-        .iter()
-        .chain(&changes.structural)
-        .chain(&changes.new)
-        .copied()
-    {
-        if !seen.insert(entity) {
-            continue;
-        }
-        let Some((location, replicated_archetype)) = ctx.resolve(entity) else {
-            continue;
-        };
-        if changes.new.contains(&entity) {
-            for &client_entity in client_buffer.iter() {
-                let Some(mut pass) = clients.get_mut(client_entity).ok().map(ClientPass::new)
-                else {
-                    continue;
-                };
-                plan_pair(
-                    &mut ctx,
-                    &signatures,
-                    entity,
-                    location,
-                    replicated_archetype,
-                    &mut pass,
-                );
+    sources.clear();
+    if !pass_items.is_empty() {
+        seen.clear();
+        for entity in changes
+            .changed
+            .iter()
+            .chain(&changes.structural)
+            .chain(&changes.new)
+            .copied()
+        {
+            if !seen.insert(entity) {
+                continue;
             }
-        } else {
-            indices_buffer.extend(holders.get(entity));
-            for index in indices_buffer.drain(..) {
-                let Some(mut pass) = clients
-                    .get_mut(slots.client(index))
-                    .ok()
-                    .map(ClientPass::new)
-                else {
-                    continue;
-                };
-                plan_pair(
-                    &mut ctx,
-                    &signatures,
-                    entity,
-                    location,
-                    replicated_archetype,
-                    &mut pass,
-                );
+            let Some((location, _)) = ctx.resolve(entity) else {
+                continue;
+            };
+            sources.push(SourceEntity {
+                entity,
+                location,
+                new_for_all: changes.new.contains(&entity),
+            });
+        }
+
+        for source in sources.iter() {
+            let replicated_archetype = ctx
+                .replicated_archetypes
+                .get(source.location.archetype_id)
+                .expect("resolved source should have a replicated archetype");
+            if source.new_for_all {
+                for item in &mut pass_items {
+                    let mut pass = ClientPass::new(item);
+                    plan_pair(
+                        &mut ctx,
+                        &signatures,
+                        source.entity,
+                        source.location,
+                        replicated_archetype,
+                        &mut pass,
+                    );
+                }
+            } else {
+                for &index in holders.get(source.entity) {
+                    let pos = positions[index.as_usize()];
+                    if pos == OUTSIDE_PASS {
+                        debug_assert!(
+                            slots.is_occupied(index),
+                            "`{index:?}` should belong to a client holding entities",
+                        );
+                        continue;
+                    }
+                    let mut pass = ClientPass::new(&mut pass_items[pos as usize]);
+                    plan_pair(
+                        &mut ctx,
+                        &signatures,
+                        source.entity,
+                        source.location,
+                        replicated_archetype,
+                        &mut pass,
+                    );
+                }
             }
         }
     }
+
+    drop(pass_items);
 
     changes.end_pass(**change_tick);
 
@@ -1133,6 +1157,13 @@ fn collect_client_sources(
     }
 }
 
+/// Candidate entity resolved once for the per-entity phase of [`collect_changes`].
+struct SourceEntity {
+    entity: Entity,
+    location: EntityLocation,
+    new_for_all: bool,
+}
+
 /// Client components borrowed for [`collect_changes`].
 type ClientData = (
     Entity,
@@ -1142,6 +1173,7 @@ type ClientData = (
     &'static mut PriorityMap,
     &'static mut ClientVisibility,
     &'static mut ClientPending,
+    &'static ClientIndex,
 );
 
 /// Query item of [`ClientData`].
@@ -1153,31 +1185,37 @@ type ClientItem<'a> = (
     Mut<'a, PriorityMap>,
     Mut<'a, ClientVisibility>,
     Mut<'a, ClientPending>,
+    &'a ClientIndex,
 );
 
-/// A client's replication state for the duration of a send pass.
+/// A client's replication state borrowed from one client's query item for that client's planning
+/// in [`collect_changes`].
+///
+/// Stores `&mut` via `bypass_change_detection` so cached query items can be reborrowed across
+/// pairs without triggering change detection. Nothing queries `Changed` on these internal
+/// client replication components, so change-detection tracking is not needed.
 struct ClientPass<'a> {
     entity: Entity,
-    updates: Mut<'a, Updates>,
-    mutations: Mut<'a, Mutations>,
-    ticks: Mut<'a, ClientTicks>,
-    priority_map: Mut<'a, PriorityMap>,
-    visibility: Mut<'a, ClientVisibility>,
-    pending: Mut<'a, ClientPending>,
+    updates: &'a mut Updates,
+    mutations: &'a mut Mutations,
+    ticks: &'a mut ClientTicks,
+    priority_map: &'a mut PriorityMap,
+    visibility: &'a mut ClientVisibility,
+    pending: &'a mut ClientPending,
 }
 
 impl<'a> ClientPass<'a> {
     fn new(
-        (entity, updates, mutations, ticks, priority_map, visibility, pending): ClientItem<'a>,
+        (entity, updates, mutations, ticks, priority_map, visibility, pending, _): &'a mut ClientItem<'_>,
     ) -> Self {
         Self {
-            entity,
-            updates,
-            mutations,
-            ticks,
-            priority_map,
-            visibility,
-            pending,
+            entity: *entity,
+            updates: updates.bypass_change_detection(),
+            mutations: mutations.bypass_change_detection(),
+            ticks: ticks.bypass_change_detection(),
+            priority_map: priority_map.bypass_change_detection(),
+            visibility: visibility.bypass_change_detection(),
+            pending: pending.bypass_change_detection(),
         }
     }
 }
@@ -1263,7 +1301,6 @@ fn plan_pair_components(
         return;
     }
 
-    let entity_priority = ctx.query.get_priority(location);
     let mut needs_pending = false;
     let (new_for_client, has_removals) = {
         let entity_ticks = pass.ticks.entity_ticks(entity);
@@ -1284,6 +1321,8 @@ fn plan_pair_components(
             pass.updates.add_changed_entity(entity);
         }
 
+        let mut entity_tracked = None;
+        let mut base_priority = None;
         for &(rule, _) in &replicated_archetype.components {
             let (component_index, ..) = ctx.registry.get(rule.fns_id);
 
@@ -1296,28 +1335,28 @@ fn plan_pair_components(
             if let Some(entity_ticks) = entity_ticks
                 && entity_ticks.components.contains(component_index)
             {
-                let unacknowledged = ctx
-                    .tracked
-                    .get(entity)
-                    .ok()
+                if component_lifetime.is_some() || rule.mode == ReplicationMode::Once {
+                    continue;
+                }
+                let entity_tracked =
+                    *entity_tracked.get_or_insert_with(|| ctx.tracked.get(entity).ok());
+                let unacknowledged = entity_tracked
                     .and_then(|tracked| tracked.changed_at(component_index))
                     .is_some_and(|changed_at| changed_at.is_newer(entity_ticks.server_tick));
-                if component_lifetime.is_some()
-                    || rule.mode == ReplicationMode::Once
-                    || !unacknowledged
-                {
+                if !unacknowledged {
                     continue;
                 }
 
                 // This client still needs this change, so the pair stays pending until the
                 // mutation is acknowledged or merged into an update message.
                 needs_pending = true;
-                let base_priority = pass
-                    .priority_map
-                    .get(&entity)
-                    .copied()
-                    .or(entity_priority)
-                    .unwrap_or(1.0);
+                let base_priority = *base_priority.get_or_insert_with(|| {
+                    pass.priority_map
+                        .get(&entity)
+                        .copied()
+                        .or_else(|| ctx.query.get_priority(location))
+                        .unwrap_or(1.0)
+                });
 
                 let tick_diff = ctx.server_tick - entity_ticks.server_tick;
                 if pass.updates.changed_entity_added()
@@ -1377,7 +1416,7 @@ fn plan_pair_components(
                 "merging mutations for `{entity}` with updates for client `{}`",
                 pass.entity
             );
-            pass.updates.take_added_entity(&mut pass.mutations);
+            pass.updates.take_added_entity(pass.mutations);
         }
 
         pass.updates.add_tick_update(entity);
@@ -1525,7 +1564,7 @@ fn serialize_changes(
     }
 
     if let Some(err) = first_err {
-        for (_, mut updates, mut mutations, _, _, _, mut pending) in clients.iter_mut() {
+        for (_, mut updates, mut mutations, _, _, _, mut pending, _) in clients.iter_mut() {
             updates.discard_entities(failed_entities, &mut pending.entities);
             mutations.discard_entities(failed_entities, &mut pending.entities);
         }
@@ -1535,9 +1574,10 @@ fn serialize_changes(
     Ok(())
 }
 
-/// Sends previously constructed [`Updates`] and [`Mutations`].
+/// Sends previously constructed [`Updates`] and [`Mutations`] in [`ClientIndex`] order.
 fn send_messages(
     mut split_buffer: Local<Vec<MutationsSplit>>,
+    mut client_order: Local<Vec<(ClientIndex, Entity)>>,
     time: Res<Time<Real>>,
     server_tick: Res<ServerTick>,
     track_mutate_messages: Res<TrackMutateMessages>,
@@ -1556,7 +1596,19 @@ fn send_messages(
 ) -> Result<()> {
     let server_tick_range = serialized.tick_range(**server_tick);
 
-    for (client, mut updates, mut mutations, connected, mut ticks, &index) in &mut clients {
+    client_order.clear();
+    client_order.extend(
+        clients
+            .iter()
+            .map(|(client, _, _, _, _, &index)| (index, client)),
+    );
+    client_order.sort_unstable_by_key(|&(index, _)| index);
+
+    for &(index, client) in client_order.iter() {
+        let Ok((_, mut updates, mut mutations, connected, mut ticks, _)) = clients.get_mut(client)
+        else {
+            continue;
+        };
         if !updates.is_empty() {
             ticks.update_tick = **server_tick;
 
@@ -1937,6 +1989,165 @@ mod tests {
                 .changed_at(component_index),
             None
         );
+    }
+
+    #[test]
+    fn send_messages_orders_by_client_index() {
+        #[derive(Component, serde::Deserialize, serde::Serialize)]
+        struct OrderedValue(u32);
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            StatesPlugin,
+            RepliconPlugins
+                .set(RepliconSharedPlugin {
+                    auth_method: AuthMethod::None,
+                })
+                .set(ServerPlugin::new(PostUpdate)),
+        ))
+        .replicate::<OrderedValue>()
+        .finish();
+        app.world_mut()
+            .resource_mut::<NextState<ServerState>>()
+            .set(ServerState::Running);
+        app.update();
+
+        let c0 = app
+            .world_mut()
+            .spawn(ConnectedClient { max_size: 1200 })
+            .id();
+        let c1 = app
+            .world_mut()
+            .spawn(ConnectedClient { max_size: 1200 })
+            .id();
+        let c2 = app
+            .world_mut()
+            .spawn(ConnectedClient { max_size: 1200 })
+            .id();
+        app.world_mut().despawn(c0);
+        // Reusing slot 0 gives `c3` a lower `ClientIndex` than `c1` and `c2` despite a later spawn.
+        let c3 = app
+            .world_mut()
+            .spawn(ConnectedClient { max_size: 1200 })
+            .id();
+        assert_eq!(
+            [c3, c1, c2].map(|c| app.world().get::<ClientIndex>(c).unwrap().as_usize()),
+            [0, 1, 2]
+        );
+
+        let entity = app.world_mut().spawn((Replicated, OrderedValue(1))).id();
+        app.update();
+        let update_clients: Vec<_> = app
+            .world_mut()
+            .resource_mut::<ServerMessages>()
+            .drain_sent()
+            .map(|(client, _, _)| client)
+            .collect();
+        assert_eq!(update_clients, vec![c3, c1, c2]);
+
+        app.world_mut().get_mut::<OrderedValue>(entity).unwrap().0 = 2;
+        app.update();
+        let mutation_clients: Vec<_> = app
+            .world_mut()
+            .resource_mut::<ServerMessages>()
+            .drain_sent()
+            .map(|(client, _, _)| client)
+            .collect();
+        assert_eq!(mutation_clients, vec![c3, c1, c2]);
+    }
+
+    #[cfg(feature = "op_counters")]
+    #[test]
+    fn changed_held_entity_evaluates_active_holders_and_preserves_holdings() {
+        #[derive(Component, serde::Deserialize, serde::Serialize)]
+        struct HeldValue(u32);
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            StatesPlugin,
+            RepliconPlugins
+                .set(RepliconSharedPlugin {
+                    auth_method: AuthMethod::None,
+                })
+                .set(ServerPlugin::new(PostUpdate)),
+        ))
+        .replicate::<HeldValue>()
+        .finish();
+        app.world_mut()
+            .resource_mut::<NextState<ServerState>>()
+            .set(ServerState::Running);
+        app.update();
+
+        let while_visible =
+            app.world_mut()
+                .resource_scope(|world, mut filter_registry: Mut<FilterRegistry>| {
+                    world.resource_scope(|world, mut registry: Mut<ReplicationRegistry>| {
+                        filter_registry.register_scope::<Entity>(
+                            world,
+                            &mut registry,
+                            ScopeLifetime::WhileVisible,
+                        )
+                    })
+                });
+
+        let entity = app.world_mut().spawn((Replicated, HeldValue(1))).id();
+        let holder_a = app
+            .world_mut()
+            .spawn(ConnectedClient { max_size: 1200 })
+            .id();
+        let holder_b = app
+            .world_mut()
+            .spawn(ConnectedClient { max_size: 1200 })
+            .id();
+        let disabled_holder = app
+            .world_mut()
+            .spawn(ConnectedClient { max_size: 1200 })
+            .id();
+        let without_visibility_holder = app
+            .world_mut()
+            .spawn(ConnectedClient { max_size: 1200 })
+            .id();
+        let mut hider_visibility = ClientVisibility::default();
+        hider_visibility.set(entity, while_visible, false);
+        let _hider = app
+            .world_mut()
+            .spawn((ConnectedClient { max_size: 1200 }, hider_visibility))
+            .id();
+
+        app.update();
+        app.world_mut()
+            .resource_mut::<ServerMessages>()
+            .drain_sent()
+            .for_each(drop);
+
+        let expected_holders = app.world().resource::<EntityHolders>().get(entity).to_vec();
+        assert_eq!(expected_holders.len(), 4);
+
+        app.world_mut().entity_mut(disabled_holder).insert(Disabled);
+        app.world_mut()
+            .entity_mut(without_visibility_holder)
+            .remove::<ClientVisibility>();
+        app.world_mut().get_mut::<HeldValue>(entity).unwrap().0 = 2;
+        app.update();
+
+        let ops = *app.world().resource::<ReplicationOps>();
+        assert_eq!(ops.pair_evaluations, 2);
+        assert_eq!(ops.visibility_lookups, 2);
+        assert_eq!(ops.client_ticks_lookups, 2);
+        assert_eq!(
+            app.world().resource::<EntityHolders>().get(entity),
+            expected_holders.as_slice()
+        );
+
+        let sent_clients: Vec<_> = app
+            .world()
+            .resource::<ServerMessages>()
+            .iter_sent()
+            .map(|(client, _, _)| client)
+            .collect();
+        assert_eq!(sent_clients, vec![holder_a, holder_b]);
     }
 
     #[cfg(feature = "client")]

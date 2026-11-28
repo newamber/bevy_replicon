@@ -23,6 +23,13 @@ use crate::shared::replication::client_ticks::{ClientTicks, EntityTicks};
 #[component(on_add = occupy_slot, on_remove = release_slot)]
 pub(crate) struct ClientIndex(u32);
 
+impl ClientIndex {
+    /// Returns the dense slot index as `usize`.
+    pub(crate) fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
 fn occupy_slot(mut world: DeferredWorld, ctx: HookContext) {
     let index = world.resource_mut::<ClientSlots>().occupy(ctx.entity);
     let mut client_index = world
@@ -60,6 +67,16 @@ impl ClientSlots {
 
     fn release(&mut self, index: ClientIndex) {
         self.0[index.0 as usize] = None;
+    }
+
+    /// Returns the number of allocated client slots.
+    pub(crate) fn slot_count(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns whether `index` currently holds a client entity.
+    pub(crate) fn is_occupied(&self, index: ClientIndex) -> bool {
+        self.0.get(index.0 as usize).copied().flatten().is_some()
     }
 
     /// Returns the client entity of an occupied slot.
