@@ -3,10 +3,12 @@
 //! These tests pin the cost shape of change-driven collection. The pass enumerates
 //! candidate `(entity, client)` pairs from per-client sources:
 //! re-evaluations ([`ClientPending::reevaluate_all`]), visibility changes, unacknowledged mutations
-//! ([`ClientPending::entities`]); and per-entity sources (`changed` / `structural` / `new`
-//! against `EntityHolders`) instead of testing every entity against every client. A pair
-//! re-enumerated by a second source is deduplicated inside `plan_pair`, which still
-//! counts as a pair evaluation plus one ticks lookup but no visibility lookup.
+//! ([`ClientPending::entities`]); and per-entity sources (`changed` / `structural` against
+//! `EntityHolders`, `new` against its candidate clients) instead of testing every entity
+//! against every client. A pair re-enumerated by a second source is deduplicated inside
+//! `plan_pair`, which still counts as a pair evaluation plus one ticks lookup but does
+//! no per-pair mask lookup; each per-entity source resolves its entity's allow-list
+//! entry once before enumerating, counted as a single visibility lookup.
 
 use bevy::{
     ecs::{entity_disabling::Disabled, system::RunSystemOnce},
@@ -19,11 +21,12 @@ use bevy_replicon::{
         ReplicationOps,
         visibility::{
             client_visibility::ClientVisibility,
+            filters_mask::FilterBit,
             grants::{VisibilityGrants, VisibilityWriter},
             registry::FilterRegistry,
         },
     },
-    shared::replication::registry::ReplicationRegistry,
+    shared::{backend::channels::ServerChannel, replication::registry::ReplicationRegistry},
     test_app::ServerTestAppExt,
 };
 use serde::{Deserialize, Serialize};
@@ -39,10 +42,11 @@ fn spawn_evaluates_every_pair_once() {
     let ops = scenario.send_pass();
 
     // Each of the 16 clients re-evaluates all 16 entities (`16 * 16` evaluated pairs). The
-    // `new` source then enumerates the same pairs again and each is deduplicated.
+    // `new` source then enumerates the same pairs again and each is deduplicated, resolving
+    // each entity's allow-list entry once (`+ 16` visibility lookups).
     assert_eq!(ops.scanned_entities, 16);
     assert_eq!(ops.pair_evaluations, 2 * 16 * 16);
-    assert_eq!(ops.visibility_lookups, 16 * 16);
+    assert_eq!(ops.visibility_lookups, 16 * 16 + 16);
     assert_eq!(ops.client_ticks_lookups, 2 * 16 * 16);
     // One snapshot per entity, shared by all clients through the cache.
     assert_eq!(ops.snapshot_serializations, 16);
@@ -58,10 +62,11 @@ fn changes_reach_only_holders() {
     let ops = scenario.send_pass();
 
     // All 16 entities are scanned, but only the 4 changed ones produce pairs: each is
-    // evaluated once per holder, `4 * 16` evaluations in total.
+    // evaluated once per holder, `4 * 16` evaluations in total, and each resolves its
+    // allow-list entry once (`4` visibility lookups).
     assert_eq!(ops.scanned_entities, 16);
     assert_eq!(ops.pair_evaluations, 4 * 16);
-    assert_eq!(ops.visibility_lookups, 4 * 16);
+    assert_eq!(ops.visibility_lookups, 4);
     assert_eq!(ops.client_ticks_lookups, 4 * 16);
     assert_eq!(ops.snapshot_serializations, 4);
     assert_eq!(ops.diff_serializations, 0);
@@ -316,13 +321,14 @@ fn signature_mappings() {
     app.world_mut().spawn((Replicated, Signature::from(1)));
 
     // First pass: each of the 3 clients re-evaluates both entities, and the `new` source
-    // enumerates them again for deduplication (`2 * 3` evaluated, `2 * 3` deduplicated).
-    // Mappings are written while sending, without extra pairs.
+    // enumerates them again for deduplication (`2 * 3` evaluated, `2 * 3` deduplicated,
+    // `2` per-entity allow-list resolutions). Mappings are written while sending,
+    // without extra pairs.
     app.update();
     let ops = *app.world().resource::<ReplicationOps>();
     assert_eq!(ops.scanned_entities, 2);
     assert_eq!(ops.pair_evaluations, 2 * (3 + 3));
-    assert_eq!(ops.visibility_lookups, 2 * 3);
+    assert_eq!(ops.visibility_lookups, 2 * 3 + 2);
     assert_eq!(ops.client_ticks_lookups, 2 * (3 + 3));
 
     // Unchanged pass: the entities are scanned but produce no pairs.
@@ -376,9 +382,10 @@ fn despawn_and_component_removal() {
     let ops = *app.world().resource::<ReplicationOps>();
     // `collect_despawns` and `collect_removals` each visit the 3 holders (`3 + 3`), and
     // `component_removed` lands in `structural` and is evaluated once per holder (`+ 3`).
+    // Each of the three per-entity sources resolves the allow-list entry once.
     assert_eq!(ops.scanned_entities, 1);
     assert_eq!(ops.pair_evaluations, 3 + 3 + 3);
-    assert_eq!(ops.visibility_lookups, 3 + 3 + 3);
+    assert_eq!(ops.visibility_lookups, 1 + 1 + 1);
     assert_eq!(ops.client_ticks_lookups, 3 + 3 + 3);
     // Nobody hid `despawned`, so `VisibilityGrants` has no entries to clean up.
     assert_eq!(ops.grant_cleanups, 0);
@@ -410,10 +417,11 @@ fn despawn_visits_holders_only() {
     app.world_mut().despawn(entity);
     app.update();
     let ops = *app.world().resource::<ReplicationOps>();
-    // `collect_despawns` evaluates only the 3 holders and removes only the 3 grant entries
-    // from `VisibilityGrants` (`O(g)`), without visiting all 100 clients.
+    // `collect_despawns` evaluates only the 3 holders, resolves the allow-list entry once,
+    // and removes only the 3 grant entries from `VisibilityGrants` (`O(g)`), without
+    // visiting all 100 clients.
     assert_eq!(ops.pair_evaluations, 3);
-    assert_eq!(ops.visibility_lookups, 3);
+    assert_eq!(ops.visibility_lookups, 1);
     assert_eq!(ops.client_ticks_lookups, 3);
     assert_eq!(ops.grant_cleanups, 3);
 }
@@ -498,8 +506,11 @@ fn filter_grant_100_clients_stores_only_granted() {
     assert_eq!(ops.is_visible_calls, 100);
     assert_eq!(ops.grant_writes, 3);
     assert_eq!(app.world().resource::<VisibilityGrants>().granted_len(), 3);
-    // Planning the new entity still evaluates all 100 clients.
-    assert_eq!(ops.pair_evaluations, 100);
+    // `new` resolves the entity's allow-list entry once and enumerates only the 3 granted
+    // clients as candidates.
+    assert_eq!(ops.pair_evaluations, 3);
+    assert_eq!(ops.visibility_lookups, 1);
+    assert_eq!(ops.client_ticks_lookups, 3);
     assert_eq!(
         app.world().resource::<ServerMessages>().iter_sent().count(),
         3
@@ -514,9 +525,204 @@ fn filter_grant_100_clients_stores_only_granted() {
     app.update();
     let ops = *app.world().resource::<ReplicationOps>();
     assert_eq!(ops.pair_evaluations, 3);
+    assert_eq!(ops.visibility_lookups, 1);
     assert_eq!(
         app.world().resource::<ServerMessages>().iter_sent().count(),
         3
+    );
+}
+
+#[test]
+fn new_source_candidates_follow_scope_lifetimes() {
+    let mut app = server_app();
+    let (wv, af, ap, wv2, sc) =
+        app.world_mut()
+            .resource_scope(|world, mut filter_registry: Mut<FilterRegistry>| {
+                world.resource_scope(|world, mut registry: Mut<ReplicationRegistry>| {
+                    (
+                        filter_registry.register_scope::<Entity>(
+                            world,
+                            &mut registry,
+                            ScopeLifetime::WhileVisible,
+                        ),
+                        filter_registry.register_scope::<Entity>(
+                            world,
+                            &mut registry,
+                            ScopeLifetime::AfterFirstVisibility,
+                        ),
+                        filter_registry.register_scope::<Entity>(
+                            world,
+                            &mut registry,
+                            ScopeLifetime::AlwaysPresent,
+                        ),
+                        filter_registry.register_scope::<Entity>(
+                            world,
+                            &mut registry,
+                            ScopeLifetime::WhileVisible,
+                        ),
+                        filter_registry.register_scope::<SingleComponent<Value>>(
+                            world,
+                            &mut registry,
+                            ScopeLifetime::WhileVisible,
+                        ),
+                    )
+                })
+            });
+
+    // `clients[7]` stays `Disabled`: a granted client outside the pass is still skipped.
+    // `clients[8]` has `ClientVisibility` but no `ClientTicks` (and so no `ClientIndex`):
+    // it can be granted but is never in the pass.
+    let mut clients: Vec<Entity> = (0..8)
+        .map(|_| {
+            app.world_mut()
+                .spawn(ConnectedClient { max_size: 1200 })
+                .id()
+        })
+        .collect();
+    app.world_mut().entity_mut(clients[7]).insert(Disabled);
+    clients.push(app.world_mut().spawn(ClientVisibility::default()).id());
+
+    // Drain initial `reevaluate_all` so each spawn pass isolates `new` source evaluation.
+    app.update();
+
+    fn hide(app: &mut App, clients: &[Entity], entity: Entity, bit: FilterBit, hidden: &[usize]) {
+        for &i in hidden {
+            app.world_mut()
+                .get_mut::<ClientVisibility>(clients[i])
+                .unwrap()
+                .set(entity, bit, false);
+        }
+    }
+
+    // Client ordinals that received an update-channel message this pass (spawns and
+    // despawns), which also drains `sent_messages` for the next pass.
+    let update_recipients = |app: &mut App, clients: &[Entity]| {
+        let mut recipients: Vec<usize> = app
+            .world_mut()
+            .resource_mut::<ServerMessages>()
+            .drain_sent()
+            .filter(|(_, channel, _)| *channel == usize::from(ServerChannel::Updates))
+            .map(|(client, ..)| clients.iter().position(|&c| c == client).unwrap())
+            .collect();
+        recipients.sort_unstable();
+        recipients
+    };
+    update_recipients(&mut app, &clients);
+
+    // `WhileVisible` grants materialize as "all clients minus the hidden ones"; the
+    // granted `Disabled` and index-less clients are skipped, leaving 2 candidates.
+    let e_while = app.world_mut().spawn((Replicated, Value(1))).id();
+    hide(&mut app, &clients, e_while, wv, &[2, 3, 4, 5, 6]); // grants c0, c1, c7, c8
+    app.update();
+    let grants = app.world().resource::<VisibilityGrants>();
+    assert!(grants.hidden(e_while, clients[7]).is_empty());
+    assert!(grants.hidden(e_while, clients[8]).is_empty());
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 2);
+    assert_eq!(ops.visibility_lookups, 1);
+    assert_eq!(ops.client_ticks_lookups, 2);
+    assert_eq!(update_recipients(&mut app, &clients), [0, 1]);
+
+    // `AfterFirstVisibility` is an entity bit too: granted clients are candidates.
+    let e_after = app.world_mut().spawn((Replicated, Value(2))).id();
+    hide(&mut app, &clients, e_after, af, &[0, 1, 4, 5, 6, 7, 8]); // grants c2, c3
+    app.update();
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 2);
+    assert_eq!(ops.visibility_lookups, 1);
+    assert_eq!(ops.client_ticks_lookups, 2);
+    assert_eq!(update_recipients(&mut app, &clients), [2, 3]);
+
+    // `AlwaysPresent` disables candidacy: every in-pass client is evaluated and the
+    // hidden client still receives the spawn.
+    let e_always = app.world_mut().spawn((Replicated, Value(3))).id();
+    hide(&mut app, &clients, e_always, ap, &[0]);
+    app.update();
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 7);
+    assert_eq!(ops.visibility_lookups, 1);
+    assert_eq!(ops.client_ticks_lookups, 7);
+    assert_eq!(update_recipients(&mut app, &clients), [0, 1, 2, 3, 4, 5, 6]);
+
+    // Any `AlwaysPresent` bit in the allow-list disables candidacy for the whole entity.
+    // c4 is granted `wv` but hidden by `ap`: it still receives the spawn, while clients
+    // granted only `ap` are rejected by `wv`.
+    let e_mixed = app.world_mut().spawn((Replicated, Value(4))).id();
+    hide(&mut app, &clients, e_mixed, wv, &[0, 1, 2, 3, 5, 6, 7, 8]); // grants c4
+    hide(&mut app, &clients, e_mixed, ap, &[0, 4]); // hides c0, c4
+    app.update();
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 7);
+    assert_eq!(ops.visibility_lookups, 1);
+    assert_eq!(ops.client_ticks_lookups, 7);
+    assert_eq!(update_recipients(&mut app, &clients), [4]);
+
+    // Two entity bits: candidates are the union of both grant lists (c0 granted both, c1
+    // only `wv2`); c1 is evaluated but rejected by the combined mask.
+    let e_cross = app.world_mut().spawn((Replicated, Value(5))).id();
+    hide(&mut app, &clients, e_cross, wv2, &[2, 3, 4, 5, 6, 7, 8]); // grants c0, c1
+    hide(&mut app, &clients, e_cross, af, &[1, 2, 3, 4, 5, 6, 7, 8]); // grants c0
+    app.update();
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 2);
+    assert_eq!(ops.visibility_lookups, 1);
+    assert_eq!(ops.client_ticks_lookups, 2);
+    assert_eq!(update_recipients(&mut app, &clients), [0]);
+
+    // An attached bit with an empty grant list yields no candidates.
+    let e_empty = app.world_mut().spawn((Replicated, Value(6))).id();
+    hide(
+        &mut app,
+        &clients,
+        e_empty,
+        wv,
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8],
+    ); // grants nobody
+    app.update();
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 0);
+    assert_eq!(ops.visibility_lookups, 1);
+    assert_eq!(ops.client_ticks_lookups, 0);
+    assert_eq!(update_recipients(&mut app, &clients), []);
+
+    // A components-scope bit is not an entity bit: candidacy stays all in-pass clients
+    // and the hidden client still gets the spawn without `Value`.
+    let e_comp = app.world_mut().spawn((Replicated, Value(7))).id();
+    hide(&mut app, &clients, e_comp, sc, &[0]);
+    app.update();
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 7);
+    assert_eq!(ops.visibility_lookups, 1);
+    assert_eq!(ops.client_ticks_lookups, 7);
+    assert_eq!(update_recipients(&mut app, &clients), [0, 1, 2, 3, 4, 5, 6]);
+
+    // Revoking a `WhileVisible` holder marks the pair `lost` + `changed`, so it is
+    // evaluated by `iter_lost`, `drain_lost`, and `visibility.changed`; only the last
+    // performs a mask lookup since `lost` entries carry their own filter mask. The
+    // entity is despawned for that client.
+    let c1 = clients[1];
+    app.world_mut()
+        .run_system_once(move |mut writer: VisibilityWriter| {
+            writer.revoke(e_while, wv, c1);
+        })
+        .unwrap();
+    app.update();
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 3);
+    assert_eq!(ops.visibility_lookups, 1);
+    assert_eq!(update_recipients(&mut app, &clients), [1]);
+
+    // Mutating afterwards reaches the sole remaining holder; the `changed` source
+    // resolves the entity's allow-list entry once.
+    app.world_mut().get_mut::<Value>(e_while).unwrap().0 += 1;
+    app.update();
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.pair_evaluations, 1);
+    assert_eq!(ops.visibility_lookups, 1);
+    assert_eq!(ops.client_ticks_lookups, 1);
+    assert_eq!(
+        app.world().resource::<ServerMessages>().iter_sent().count(),
+        1
     );
 }
 
@@ -681,9 +887,10 @@ fn update_merge_drops_pending_pair() {
         .insert(Points(Vec::new()));
     app.update();
     let ops = *app.world().resource::<ReplicationOps>();
-    // `pending` evaluates the pair, `changed`/`structural` enumerate it again for dedup.
+    // `pending` evaluates the pair, `changed`/`structural` enumerate it again for dedup;
+    // the pair is deduplicated, but the source resolves the allow-list entry once first.
     assert_eq!(ops.pair_evaluations, 2);
-    assert_eq!(ops.visibility_lookups, 1);
+    assert_eq!(ops.visibility_lookups, 2);
 
     app.update();
     let ops = *app.world().resource::<ReplicationOps>();
@@ -813,14 +1020,14 @@ fn reevaluate_pair_is_not_reevaluated() {
 
     // Re-enable and change the entity on the same tick: the re-evaluation evaluates the pair
     // once, and the `changed` source's enumeration is deduplicated (one more pair
-    // evaluation and ticks lookup, no visibility lookup).
+    // evaluation and ticks lookup, plus the source's single allow-list resolution).
     app.world_mut().entity_mut(client).remove::<Disabled>();
     app.world_mut().get_mut::<Value>(entity).unwrap().0 = 1;
     app.update();
     let ops = *app.world().resource::<ReplicationOps>();
     assert_eq!(ops.scanned_entities, 1);
     assert_eq!(ops.pair_evaluations, 2);
-    assert_eq!(ops.visibility_lookups, 1);
+    assert_eq!(ops.visibility_lookups, 2);
     assert_eq!(ops.client_ticks_lookups, 2);
 }
 

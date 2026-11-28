@@ -10,11 +10,12 @@ use crate::{
     server::allow_disabling::AllowDisabling,
     shared::replication::{
         registry::ReplicationRegistry,
-        visibility::{FilterScope, VisibilityFilter},
+        visibility::{FilterScope, ScopeLifetime, VisibilityFilter},
     },
 };
 use client_visibility::ClientVisibility;
-use grants::{VisibilityWrite, VisibilityWriteQueue, VisibilityWriter};
+use filters_mask::FiltersMask;
+use grants::{ScopedEntity, VisibilityWrite, VisibilityWriteQueue, VisibilityWriter};
 use registry::FilterRegistry;
 
 /// Remote visibility functions for [`App`].
@@ -130,6 +131,30 @@ impl AppVisibilityExt for App {
 /// [`AppVisibilityExt::add_visibility_filter`].
 pub fn apply_visibility_writes(mut queue: VisibilityWriteQueue) {
     queue.apply();
+}
+
+/// Computes which clients a `new` entity is planned for from its allow-list entry.
+///
+/// Returns [`None`] for "all clients in the pass": the entity has no attached
+/// [`VisibilityScope::Entity`](crate::shared::replication::visibility::VisibilityScope)
+/// bits (unscoped, or only component-scope bits), or an attached entity bit is
+/// [`ScopeLifetime::AlwaysPresent`]: hidden clients still receive the spawn and are
+/// rejected by the derived mask instead. Otherwise returns `Some` with the attached
+/// entity bits; only clients granted at least one of them are candidates (partially
+/// granted clients are still evaluated and rejected by the derived mask).
+pub(in crate::server) fn new_candidate_bits(
+    scoped: Option<&ScopedEntity>,
+    registry: &FilterRegistry,
+) -> Option<FiltersMask> {
+    let entity_bits = scoped?.attached().entity_bits(registry);
+    if entity_bits.is_empty()
+        || entity_bits
+            .iter()
+            .any(|bit| registry.lifetime(bit) == ScopeLifetime::AlwaysPresent)
+    {
+        return None;
+    }
+    Some(entity_bits)
 }
 
 fn update_for_new_clients<F: VisibilityFilter>(
@@ -297,12 +322,12 @@ fn on_client_remove<F: VisibilityFilter>(
 mod tests {
     use test_log::test;
 
-    use bevy::ecs::entity_disabling::Disabled;
+    use bevy::ecs::{entity_disabling::Disabled, system::RunSystemOnce};
 
     use super::*;
     use crate::{
         server::visibility::{filters_mask::FiltersMask, grants::VisibilityGrants},
-        shared::replication::visibility::ScopeLifetime,
+        shared::replication::visibility::{ScopeLifetime, SingleComponent},
     };
 
     fn hidden(app: &App, client: Entity, entity: Entity) -> FiltersMask {
@@ -571,6 +596,70 @@ mod tests {
             !hidden(&app, client1, entity2).hides_entity(registry, ScopeLifetime::WhileVisible)
         );
     }
+
+    #[test]
+    fn new_candidates_follow_entity_bit_lifetimes() {
+        let mut app = App::new();
+        app.init_resource::<FilterRegistry>()
+            .init_resource::<ReplicationRegistry>();
+        let (while_visible, always, component) =
+            app.world_mut()
+                .resource_scope(|world, mut filters: Mut<FilterRegistry>| {
+                    world.resource_scope(|world, mut registry: Mut<ReplicationRegistry>| {
+                        (
+                            filters.register_scope::<Entity>(
+                                world,
+                                &mut registry,
+                                ScopeLifetime::WhileVisible,
+                            ),
+                            filters.register_scope::<Entity>(
+                                world,
+                                &mut registry,
+                                ScopeLifetime::AlwaysPresent,
+                            ),
+                            filters.register_scope::<SingleComponent<Marker>>(
+                                world,
+                                &mut registry,
+                                ScopeLifetime::WhileVisible,
+                            ),
+                        )
+                    })
+                });
+
+        let candidate_bits = |app: &App, entity: Entity| {
+            new_candidate_bits(
+                app.world().resource::<VisibilityGrants>().scope(entity),
+                app.world().resource::<FilterRegistry>(),
+            )
+        };
+
+        let entity = app.world_mut().spawn_empty().id();
+        // No allow-list entry: all clients.
+        assert_eq!(candidate_bits(&app, entity), None);
+
+        // Only component-scope bits attached: still all clients.
+        app.world_mut()
+            .run_system_once(move |mut w: VisibilityWriter| w.attach(entity, component))
+            .unwrap();
+        assert_eq!(candidate_bits(&app, entity), None);
+
+        // Entity bits without `AlwaysPresent`: only granted clients are candidates.
+        app.world_mut()
+            .run_system_once(move |mut w: VisibilityWriter| w.attach(entity, while_visible))
+            .unwrap();
+        let mut entity_bits = FiltersMask::default();
+        entity_bits.insert(while_visible);
+        assert_eq!(candidate_bits(&app, entity), Some(entity_bits));
+
+        // An attached `AlwaysPresent` entity bit makes all clients candidates again.
+        app.world_mut()
+            .run_system_once(move |mut w: VisibilityWriter| w.attach(entity, always))
+            .unwrap();
+        assert_eq!(candidate_bits(&app, entity), None);
+    }
+
+    #[derive(Component)]
+    struct Marker;
 
     #[derive(Component)]
     #[component(immutable)]

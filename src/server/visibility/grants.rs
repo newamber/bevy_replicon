@@ -59,25 +59,53 @@ pub struct VisibilityGrants {
     by_client: EntityHashMap<EntityHashSet>,
 }
 
-struct ScopedEntity {
+/// An entity's attached scope bits and the sorted allow-list of granted clients.
+pub(in crate::server) struct ScopedEntity {
     attached: FiltersMask,
     /// Sorted strictly ascending by client; masks are non-empty subsets of `attached`.
     granted: SmallVec<[(Entity, FiltersMask); 4]>,
 }
 
-impl VisibilityGrants {
-    /// Returns the derived hidden mask (`attached - granted`) for `entity` and `client`.
-    pub fn hidden(&self, entity: Entity, client: Entity) -> FiltersMask {
-        let Some(scoped) = self.entities.get(&entity) else {
-            return FiltersMask::default();
-        };
-        let mut hidden = scoped.attached;
-        if let Ok(idx) = scoped.granted.binary_search_by_key(&client, |&(c, _)| c) {
-            for bit in scoped.granted[idx].1.iter() {
+impl ScopedEntity {
+    /// Returns the derived hidden mask (`attached - granted`) for `client` (`O(log g)`).
+    pub(in crate::server) fn hidden(&self, client: Entity) -> FiltersMask {
+        let mut hidden = self.attached;
+        if let Ok(idx) = self.granted.binary_search_by_key(&client, |&(c, _)| c) {
+            for bit in self.granted[idx].1.iter() {
                 hidden.remove(bit);
             }
         }
         hidden
+    }
+
+    /// Returns the scope bits attached to the entity.
+    pub(in crate::server) fn attached(&self) -> FiltersMask {
+        self.attached
+    }
+
+    /// Iterates granted clients whose masks intersect `bits`, in ascending client order (`O(g)`).
+    pub(in crate::server) fn granted_any(
+        &self,
+        bits: FiltersMask,
+    ) -> impl Iterator<Item = Entity> + '_ {
+        self.granted
+            .iter()
+            .filter(move |&(_, mask)| mask.intersects(bits))
+            .map(|&(client, _)| client)
+    }
+}
+
+impl VisibilityGrants {
+    /// Returns the derived hidden mask (`attached - granted`) for `entity` and `client`.
+    pub fn hidden(&self, entity: Entity, client: Entity) -> FiltersMask {
+        self.entities
+            .get(&entity)
+            .map_or_default(|scoped| scoped.hidden(client))
+    }
+
+    /// Returns the entity's allow-list entry for per-entity resolution in the send pass.
+    pub(in crate::server) fn scope(&self, entity: Entity) -> Option<&ScopedEntity> {
+        self.entities.get(&entity)
     }
 
     /// Returns the scope bits currently attached to `entity`.

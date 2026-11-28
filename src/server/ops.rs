@@ -35,8 +35,9 @@ pub struct ReplicationOps {
     /// `(entity, client)` pairs whose visibility or tick state is evaluated by the collection
     /// systems, including the clients checked by the change pre-check.
     pub pair_evaluations: u64,
-    /// [`VisibilityGrants::hidden`](super::visibility::grants::VisibilityGrants::hidden)
-    /// mask lookups.
+    /// Allow-list resolutions in
+    /// [`VisibilityGrants`](super::visibility::grants::VisibilityGrants): once per source
+    /// entity for per-entity sources, once per evaluated pair for per-client sources.
     pub visibility_lookups: u64,
     /// Entity lookups in a client's `ClientTicks` table.
     pub client_ticks_lookups: u64,

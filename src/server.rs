@@ -65,7 +65,12 @@ use replication_messages::{
 use replication_query::ReplicationQuery;
 use server_tick::ServerTick;
 use tick_changes::{TickChanges, TicksTracked};
-use visibility::{client_visibility::ClientVisibility, grants::VisibilityGrants};
+use visibility::{
+    client_visibility::ClientVisibility,
+    filters_mask::FiltersMask,
+    grants::{ScopedEntity, VisibilityGrants},
+    new_candidate_bits,
+};
 
 #[cfg(feature = "op_counters")]
 pub use ops::ReplicationOps;
@@ -566,6 +571,7 @@ fn collect_despawns(
         despawned_entities.push(entity);
         // Highest index first, so each release removes the last holder.
         holders_buffer.extend(holders.get(entity).iter().rev());
+        let mut scope = None;
         for index in holders_buffer.drain(..) {
             let Ok((
                 client,
@@ -582,9 +588,12 @@ fn collect_despawns(
             };
             ops.record(ReplicationOp::PairEvaluation, 1);
             let hidden_lifetime = visibility.as_ref().and_then(|_| {
-                ops.record(ReplicationOp::VisibilityLookup, 1);
-                grants
-                    .hidden(entity, client)
+                let scope = *scope.get_or_insert_with(|| {
+                    ops.record(ReplicationOp::VisibilityLookup, 1);
+                    grants.scope(entity)
+                });
+                scope
+                    .map_or_default(|scoped| scoped.hidden(client))
                     .hidden_entity_lifetime(&registry)
             });
             ops.record(ReplicationOp::ClientTicksLookup, 1);
@@ -699,6 +708,7 @@ fn collect_removals(
     }
 
     for (&entity, remove_ids) in removal_buffer.iter() {
+        let mut scope = None;
         for &index in holders.get(entity) {
             let Ok((client, mut message, mut ticks, visibility, mut deferred, disabled)) =
                 clients.get_mut(slots.client(index))
@@ -706,10 +716,15 @@ fn collect_removals(
                 continue;
             };
             ops.record(ReplicationOp::PairEvaluation, 1);
-            ops.record(ReplicationOp::VisibilityLookup, 1);
             let mask = visibility
                 .as_ref()
-                .map(|_| grants.hidden(entity, client))
+                .map(|_| {
+                    let scope = *scope.get_or_insert_with(|| {
+                        ops.record(ReplicationOp::VisibilityLookup, 1);
+                        grants.scope(entity)
+                    });
+                    scope.map_or_default(|scoped| scoped.hidden(client))
+                })
                 .unwrap_or_default();
             ops.record(ReplicationOp::ClientTicksLookup, 1);
 
@@ -836,6 +851,28 @@ fn collect_removals(
 /// Sentinel stored in `positions` for a slot without a client in the current send pass.
 const OUTSIDE_PASS: u32 = u32::MAX;
 
+/// How a pair's allow-list entry is obtained inside [`plan_pair`].
+enum ScopeResolution<'a> {
+    /// Per-entity sources: resolved once per source entity.
+    Resolved(Option<&'a ScopedEntity>),
+    /// Per-client sources: resolved per pair after deduplication.
+    Unresolved,
+}
+
+impl ScopeResolution<'_> {
+    /// Returns the hidden mask for `client`, counting one
+    /// [`ReplicationOp::VisibilityLookup`] only for [`ScopeResolution::Unresolved`].
+    fn hidden(&self, ctx: &mut CollectCtx, entity: Entity, client: Entity) -> FiltersMask {
+        match self {
+            Self::Resolved(scoped) => scoped.map_or_default(|scoped| scoped.hidden(client)),
+            Self::Unresolved => {
+                ctx.ops.record(ReplicationOp::VisibilityLookup, 1);
+                ctx.grants.hidden(entity, client)
+            }
+        }
+    }
+}
+
 /// Plans and serializes component changes from this tick into update and mutate messages since the last entity tick.
 ///
 /// Instead of testing every replicated entity against every client, the pass enumerates
@@ -848,8 +885,9 @@ const OUTSIDE_PASS: u32 = u32::MAX;
 ///    ([`ClientPending::reevaluate_all`]), visibility changes
 ///    ([`ClientVisibility::changed`]), and unacknowledged mutations
 ///    ([`ClientPending::entities`]).
-/// 3. Per-entity sources enumerate `changed`, `structural`, and `new` entities against their
-///    [`EntityHolders`] or, for `new` entities, all clients in the pass.
+/// 3. Per-entity sources enumerate `changed` and `structural` entities against their
+///    [`EntityHolders`] and `new` entities against their candidate clients (see
+///    [`new_candidate_bits`]).
 ///
 /// Each pair is deduplicated via [`EntityTicks::visited`] or [`ClientPending::planned_unheld`]
 /// and evaluated once by [`plan_pair`]. Planning finishes with [`serialize_changes`] inside
@@ -876,9 +914,10 @@ fn collect_changes(
         ResMut<SerializedData>,
     ),
     (mut changes, mut holders): (ResMut<TickChanges>, ResMut<EntityHolders>),
-    (slots, signatures, tracked, mut ops): (
+    (slots, signatures, client_indices, tracked, mut ops): (
         Res<ClientSlots>,
         Query<&Signature>,
+        Query<&ClientIndex>,
         Query<'_, '_, &'static mut TicksTracked, AllowDisabling>,
         OpsParam,
     ),
@@ -1006,7 +1045,7 @@ fn collect_changes(
     }
 
     // Per-entity sources: changed and structural entities against their holders, and new
-    // entities against all clients in the pass.
+    // entities against their candidate clients.
     sources.clear();
     if !pass_items.is_empty() {
         seen.clear();
@@ -1026,7 +1065,7 @@ fn collect_changes(
             sources.push(SourceEntity {
                 entity,
                 location,
-                new_for_all: changes.new.contains(&entity),
+                is_new: changes.new.contains(&entity),
             });
         }
 
@@ -1035,19 +1074,38 @@ fn collect_changes(
                 .replicated_archetypes
                 .get(source.location.archetype_id)
                 .expect("resolved source should have a replicated archetype");
-            if source.new_for_all {
-                for item in &mut pass_items {
-                    let mut pass = ClientPass::new(item);
+            if source.is_new {
+                ctx.ops.record(ReplicationOp::VisibilityLookup, 1);
+                let scope = ctx.grants.scope(source.entity);
+                // `None` from `new_candidate_bits`: every client in the pass; otherwise
+                // the granted clients that are in the pass.
+                let candidates = scope.zip(new_candidate_bits(scope, ctx.filter_registry));
+                let all = candidates
+                    .is_none()
+                    .then_some(0..pass_items.len())
+                    .into_iter()
+                    .flatten();
+                let granted = candidates
+                    .into_iter()
+                    .flat_map(|(scoped, bits)| scoped.granted_any(bits))
+                    .filter_map(|client| {
+                        let pos = positions[client_indices.get(client).ok()?.as_usize()];
+                        (pos != OUTSIDE_PASS).then_some(pos as usize)
+                    });
+                for pos in all.chain(granted) {
+                    let mut pass = ClientPass::new(&mut pass_items[pos]);
                     plan_pair(
                         &mut ctx,
                         &signatures,
                         source.entity,
                         source.location,
                         replicated_archetype,
+                        ScopeResolution::Resolved(scope),
                         &mut pass,
                     );
                 }
             } else {
+                let mut scope = None;
                 for &index in holders.get(source.entity) {
                     let pos = positions[index.as_usize()];
                     if pos == OUTSIDE_PASS {
@@ -1057,6 +1115,10 @@ fn collect_changes(
                         );
                         continue;
                     }
+                    let scope = *scope.get_or_insert_with(|| {
+                        ctx.ops.record(ReplicationOp::VisibilityLookup, 1);
+                        ctx.grants.scope(source.entity)
+                    });
                     let mut pass = ClientPass::new(&mut pass_items[pos as usize]);
                     plan_pair(
                         &mut ctx,
@@ -1064,6 +1126,7 @@ fn collect_changes(
                         source.entity,
                         source.location,
                         replicated_archetype,
+                        ScopeResolution::Resolved(scope),
                         &mut pass,
                     );
                 }
@@ -1122,7 +1185,15 @@ fn collect_client_sources(
                 let Some((location, resolved_archetype)) = ctx.resolve(entity) else {
                     continue;
                 };
-                plan_pair(ctx, signatures, entity, location, resolved_archetype, pass);
+                plan_pair(
+                    ctx,
+                    signatures,
+                    entity,
+                    location,
+                    resolved_archetype,
+                    ScopeResolution::Unresolved,
+                    pass,
+                );
             }
         }
         pass.pending.reevaluate_all = false;
@@ -1141,6 +1212,7 @@ fn collect_client_sources(
                 entity,
                 location,
                 replicated_archetype,
+                ScopeResolution::Unresolved,
                 pass,
             );
         }
@@ -1156,6 +1228,7 @@ fn collect_client_sources(
                 entity,
                 location,
                 replicated_archetype,
+                ScopeResolution::Unresolved,
                 pass,
             );
         }
@@ -1167,7 +1240,7 @@ fn collect_client_sources(
 struct SourceEntity {
     entity: Entity,
     location: EntityLocation,
-    new_for_all: bool,
+    is_new: bool,
 }
 
 /// Client components borrowed for [`collect_changes`].
@@ -1261,6 +1334,7 @@ fn plan_pair(
     entity: Entity,
     location: EntityLocation,
     replicated_archetype: &ReplicatedArchetype,
+    scope: ScopeResolution,
     pass: &mut ClientPass,
 ) {
     ctx.ops.record(ReplicationOp::PairEvaluation, 1);
@@ -1288,6 +1362,7 @@ fn plan_pair(
         entity,
         location,
         replicated_archetype,
+        scope,
         pass,
     );
 }
@@ -1298,10 +1373,10 @@ fn plan_pair_components(
     entity: Entity,
     location: EntityLocation,
     replicated_archetype: &ReplicatedArchetype,
+    scope: ScopeResolution,
     pass: &mut ClientPass,
 ) {
-    ctx.ops.record(ReplicationOp::VisibilityLookup, 1);
-    let mask = ctx.grants.hidden(entity, pass.entity);
+    let mask = scope.hidden(ctx, entity, pass.entity);
     let hidden_lifetime = mask.hidden_entity_lifetime(ctx.filter_registry);
     if hidden_lifetime == Some(ScopeLifetime::WhileVisible) {
         return;
@@ -2144,7 +2219,8 @@ mod tests {
 
         let ops = *app.world().resource::<ReplicationOps>();
         assert_eq!(ops.pair_evaluations, 2);
-        assert_eq!(ops.visibility_lookups, 2);
+        // Both in-pass holders share the source's single allow-list resolution.
+        assert_eq!(ops.visibility_lookups, 1);
         assert_eq!(ops.client_ticks_lookups, 2);
         assert_eq!(
             app.world().resource::<EntityHolders>().get(entity),

@@ -1,4 +1,8 @@
-use bevy::{ecs::system::RunSystemOnce, prelude::*, state::app::StatesPlugin};
+use bevy::{
+    ecs::{entity_disabling::Disabled, system::RunSystemOnce},
+    prelude::*,
+    state::app::StatesPlugin,
+};
 use bevy_replicon::{
     prelude::*,
     server::visibility::{
@@ -713,6 +717,199 @@ fn server_stop_reset_clears_grants_and_restores_default_visibility() {
     server_app.connect_client(&mut new_client);
     sync_all(&mut server_app, core::slice::from_mut(&mut new_client));
     assert_eq!(remote_values(&mut new_client), vec![7]);
+}
+
+/// Byte-level regression: planning `new` entities only for granted clients and
+/// resolving each source entity's grant entry once must not change what any client
+/// receives. The expected bytes were recorded before that change; the scenario covers
+/// every `new`-source candidate rule via the compat `set` queue, the `changed` source,
+/// `collect_despawns`, and `collect_removals`.
+///
+/// The scenario entities are spawned at [`WIRE_ENTITY_BASE`] because enabled features
+/// allocate different numbers of startup entities (observers are entities), and entity
+/// indices are part of the pinned bytes.
+#[test]
+fn wire_bytes_per_client_are_stable() {
+    let mut app = wire_app();
+    let wv = register_entity_scope(&mut app, ScopeLifetime::WhileVisible);
+    let af = register_entity_scope(&mut app, ScopeLifetime::AfterFirstVisibility);
+    let ap = register_entity_scope(&mut app, ScopeLifetime::AlwaysPresent);
+    let wv2 = register_entity_scope(&mut app, ScopeLifetime::WhileVisible);
+    let sc = app
+        .world_mut()
+        .resource_scope(|world, mut filter_registry: Mut<FilterRegistry>| {
+            world.resource_scope(|world, mut registry: Mut<ReplicationRegistry>| {
+                filter_registry.register_scope::<SingleComponent<Secret>>(
+                    world,
+                    &mut registry,
+                    ScopeLifetime::WhileVisible,
+                )
+            })
+        });
+
+    // `clients[6]` stays `Disabled`: a granted client outside the pass is still skipped.
+    let clients: Vec<Entity> = (0..7)
+        .map(|_| {
+            app.world_mut()
+                .spawn(ConnectedClient { max_size: 1200 })
+                .id()
+        })
+        .collect();
+    app.world_mut().entity_mut(clients[6]).insert(Disabled);
+
+    while app.world_mut().spawn_empty().id().index_u32() + 1 < WIRE_ENTITY_BASE {}
+
+    // One entity per `new`-source candidate rule. The compat queue materializes each
+    // allow-list as "all current clients minus the hidden ones" at the send-pass start.
+    let e_plain = app.world_mut().spawn((Replicated, Value(0))).id();
+    let e_while = app.world_mut().spawn((Replicated, Value(1))).id();
+    let e_after = app.world_mut().spawn((Replicated, Value(2))).id();
+    let e_always = app.world_mut().spawn((Replicated, Value(3))).id();
+    let e_cross = app.world_mut().spawn((Replicated, Value(4))).id();
+    let e_secret = app
+        .world_mut()
+        .spawn((Replicated, Value(5), Secret(7)))
+        .id();
+    assert_eq!(e_plain.index_u32(), WIRE_ENTITY_BASE);
+
+    let mut hide = |entity: Entity, bit: FilterBit, hidden: &[usize]| {
+        for &i in hidden {
+            app.world_mut()
+                .get_mut::<ClientVisibility>(clients[i])
+                .unwrap()
+                .set(entity, bit, false);
+        }
+    };
+    hide(e_while, wv, &[0, 2, 4, 5]); // grants c1, c3, c6
+    hide(e_after, af, &[0, 1, 3, 4, 5, 6]); // grants c2
+    hide(e_always, ap, &[0, 6]); // hides c0 only; `AlwaysPresent` keeps all candidates
+    hide(e_cross, wv2, &[0, 2, 3, 5, 6]); // grants c1, c4
+    hide(e_cross, af, &[0, 2, 3, 4, 5, 6]); // grants c1
+    hide(e_secret, sc, &[0, 1, 2, 3, 4, 6]); // grants c5 on `Secret` only
+
+    app.update();
+    let mut wire = drain_wire(&mut app, &clients);
+
+    // Pin the grant lists so every candidate rule is provably exercised.
+    let grants = app.world().resource::<VisibilityGrants>();
+    assert!(grants.hidden(e_while, clients[1]).is_empty());
+    assert!(grants.hidden(e_while, clients[6]).is_empty());
+    assert!(grants.hidden(e_while, clients[0]).contains(wv));
+    assert!(grants.hidden(e_after, clients[2]).is_empty());
+    assert!(grants.hidden(e_always, clients[0]).contains(ap));
+    assert!(grants.hidden(e_cross, clients[1]).is_empty());
+    assert!(grants.hidden(e_cross, clients[4]).contains(af));
+    assert!(grants.hidden(e_secret, clients[5]).is_empty());
+    assert!(grants.hidden(e_secret, clients[0]).contains(sc));
+
+    // `changed` source on every `Value`; a revoke (despawn for c1) and a grant (spawn for
+    // c4) through `VisibilityWriter`; a component removal through `collect_removals`.
+    for entity in [e_plain, e_while, e_after, e_always, e_cross, e_secret] {
+        app.world_mut().get_mut::<Value>(entity).unwrap().0 += 10;
+    }
+    let (c1, c4) = (clients[1], clients[4]);
+    app.world_mut()
+        .run_system_once(move |mut writer: VisibilityWriter| {
+            writer.revoke(e_while, wv, c1);
+            writer.grant(e_after, af, c4);
+        })
+        .unwrap();
+    app.world_mut().entity_mut(e_secret).remove::<Secret>();
+    app.update();
+    wire.extend(drain_wire(&mut app, &clients));
+
+    // `collect_despawns`: the `AlwaysPresent`-hidden c0 is released without a despawn.
+    app.world_mut().despawn(e_plain);
+    app.world_mut().despawn(e_always);
+    app.update();
+    wire.extend(drain_wire(&mut app, &clients));
+
+    let expected: &[(usize, usize, &str)] = &[
+        // Pass 1: `new` source. c0 gets e_plain + e_always + e_secret; c1/c3 also e_while;
+        // c2 also e_after; c4 not e_cross (partial grant); c5 also `Secret` on e_secret.
+        (0, 0, "1002c801020000ce01020003d201020005"),
+        (
+            1,
+            0,
+            "1002c801020000ca01020001ce01020003d001020004d201020005",
+        ),
+        (2, 0, "1002c801020000cc01020002ce01020003d201020005"),
+        (3, 0, "1002c801020000ca01020001ce01020003d201020005"),
+        (4, 0, "1002c801020000ce01020003d201020005"),
+        (5, 0, "1002c801020000ce01020003d2010400050107"),
+        // Pass 2: `changed` mutations (channel 1), e_while despawn for c1, e_after spawn
+        // for c4, `Secret` removal merged into c5's update.
+        (0, 1, "0400000203c80102000ad20102000f"),
+        (1, 0, "0403ca01"),
+        (1, 1, "0400000303c80102000ace0102000dd00102000ed20102000f"),
+        (2, 1, "0400000203c80102000acc0102000cce0102000dd20102000f"),
+        (3, 1, "0400000203c80102000aca0102000bce0102000dd20102000f"),
+        (4, 0, "1003cc0102000c"),
+        (4, 1, "0400000303c80102000ace0102000dd20102000f"),
+        (5, 0, "180301d2010101d20102000f"),
+        (5, 1, "0400000303c80102000ace0102000d"),
+        // Pass 3: despawns of e_plain (all) and e_always (granted only, not c0).
+        (0, 0, "0404c801"),
+        (0, 1, "0401000404d20102000f"),
+        (1, 0, "0404c801ce01"),
+        (1, 1, "0401000404d00102000ed20102000f"),
+        (2, 0, "0404c801ce01"),
+        (2, 1, "0401000404cc0102000cd20102000f"),
+        (3, 0, "0404c801ce01"),
+        (3, 1, "0401000404ca0102000bd20102000f"),
+        (4, 0, "0404c801ce01"),
+        (4, 1, "0401000404d20102000f"),
+        (5, 0, "0404c801ce01"),
+    ];
+    assert_eq!(
+        wire,
+        expected
+            .iter()
+            .map(|&(client, channel, hex)| (client, channel, hex.to_string()))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// First scenario entity index in [`wire_bytes_per_client_are_stable`], above every
+/// startup allocation under any feature set.
+const WIRE_ENTITY_BASE: u32 = 100;
+
+/// Server-only app for [`wire_bytes_per_client_are_stable`]: authorized clients are spawned
+/// directly as `ConnectedClient` entities so `ServerMessages` can be drained per pass.
+fn wire_app() -> App {
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        StatesPlugin,
+        RepliconPlugins
+            .set(RepliconSharedPlugin {
+                auth_method: AuthMethod::None,
+            })
+            .set(ServerPlugin::new(PostUpdate)),
+    ))
+    .replicate::<Value>()
+    .replicate::<Secret>()
+    .finish();
+    app.world_mut()
+        .resource_mut::<NextState<ServerState>>()
+        .set(ServerState::Running);
+    app.update();
+    app
+}
+
+/// Collects sent messages as `(client ordinal, channel, hex)` in send order.
+fn drain_wire(app: &mut App, clients: &[Entity]) -> Vec<(usize, usize, String)> {
+    app.world_mut()
+        .resource_mut::<ServerMessages>()
+        .drain_sent()
+        .map(|(client, channel, bytes)| {
+            (
+                clients.iter().position(|&c| c == client).unwrap(),
+                channel,
+                bytes.iter().map(|b| format!("{b:02x}")).collect(),
+            )
+        })
+        .collect()
 }
 
 #[derive(Component, Deserialize, Serialize)]

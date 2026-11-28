@@ -40,7 +40,9 @@ pub(crate) struct TickChanges {
 
     /// Entities that gained `Replicated` since the last completed pass.
     ///
-    /// Enumerated against all clients in the pass so every client that does not yet hold them
+    /// Enumerated against their candidate clients (all clients in the pass when no
+    /// entity-scope bit is attached or an attached entity bit is `AlwaysPresent`,
+    /// otherwise the granted clients) so every client that does not yet hold them
     /// receives them.
     pub(crate) new: EntityHashSet,
 

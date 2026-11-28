@@ -47,6 +47,22 @@ impl FiltersMask {
         })
     }
 
+    /// Returns `true` if both masks have at least one bit in common.
+    pub(crate) fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    /// Returns the mask with only [`VisibilityScope::Entity`] bits kept.
+    pub(crate) fn entity_bits(self, registry: &FilterRegistry) -> Self {
+        let mut entity_bits = Self::default();
+        for bit in self.iter() {
+            if matches!(registry.scope(bit), VisibilityScope::Entity) {
+                entity_bits.insert(bit);
+            }
+        }
+        entity_bits
+    }
+
     /// Returns `true` if the entity is hidden by any of the filters
     /// with at most `max_lifetime`.
     pub(crate) fn hides_entity(
@@ -67,8 +83,8 @@ impl FiltersMask {
         &self,
         registry: &FilterRegistry,
     ) -> Option<ScopeLifetime> {
-        self.iter()
-            .filter(|bit| matches!(registry.scope(*bit), VisibilityScope::Entity))
+        self.entity_bits(registry)
+            .iter()
             .map(|bit| registry.lifetime(bit))
             .min()
     }
