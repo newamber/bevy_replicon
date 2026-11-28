@@ -20,10 +20,7 @@ use crate::{prelude::*, shared::replication::registry::ComponentIndex};
 /// `pending_release` is drained up front in `collect_changes` before candidate evaluation so
 /// stale holdings are released once per re-entry. The scan clears and refills `changed` at the
 /// start of each pass. When a pass completes, [`Self::end_pass`] records `last_tick` and clears
-/// `changed`, `structural`, and `new` (along with `pending_release`). If a pass fails before
-/// reaching [`Self::end_pass`], `last_tick` does not advance and `changed`, `structural`, and
-/// `new` survive into the retry pass (where `changed` is cleared and rebuilt by the rescan,
-/// while `structural` and `new` persist until a pass completes). Per-component last-changed
+/// `changed`, `structural`, and `new` (along with `pending_release`). Per-component last-changed
 /// server ticks persist across passes on each entity's [`TicksTracked`] component so clients
 /// can compare [`ClientTicks`](crate::shared::replication::client_ticks::ClientTicks)
 /// acknowledgment ticks against the tick at which each component last changed.
@@ -78,10 +75,6 @@ impl TickChanges {
     }
 
     /// Marks the pass as complete: records the scanned tick and clears per-pass collections.
-    ///
-    /// Skipped if `collect_changes` returns an error so `last_tick` does not advance and
-    /// `structural` and `new` survive for the retry (`changed` is cleared up front before the
-    /// next scan).
     pub(crate) fn end_pass(&mut self, last_tick: Tick) {
         self.last_tick = Some(last_tick);
         self.changed.clear();

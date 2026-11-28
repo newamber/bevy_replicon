@@ -1,18 +1,25 @@
 use core::{mem, ops::Range};
 
-use bevy::prelude::*;
+use bevy::{ecs::entity::EntityHashSet, prelude::*};
 use postcard::experimental::serialized_size;
 use smallvec::SmallVec;
 
-use super::{entity_ranges::EntityRanges, mutations::Mutations, serialized_data::SerializedData};
+use super::{
+    entity_ranges::EntityRanges,
+    mutations::Mutations,
+    serialized_data::{ComponentRef, SerializedData},
+};
 use crate::{
     postcard_utils,
     prelude::*,
-    server::ReplicationUserdata,
+    server::{
+        ReplicationUserdata,
+        entity_holders::{ClientIndex, EntityHolders},
+    },
     shared::{
         backend::channels::ServerChannel,
         replication::{
-            client_ticks::DiffCursors,
+            client_ticks::{ClientTicks, EntityTicks},
             message_flags::UpdateFlags,
             registry::{ComponentIndex, FnsId, component_mask::ComponentMask},
         },
@@ -21,9 +28,8 @@ use crate::{
 
 /// Entity updates for the current tick.
 ///
-/// Mappings, despawns, and removals are stored as references and resolved to byte ranges
-/// from [`SerializedData`] when packing. Component changes are stored in the form of
-/// ranges from [`SerializedData`].
+/// Mappings, despawns, removals, and component changes are stored as references and
+/// resolved to byte ranges from [`SerializedData`] when packing.
 ///
 /// Can be packed into a message using [`Self::send`].
 #[derive(Component, Default)]
@@ -41,7 +47,7 @@ pub(crate) struct Updates {
     /// Component removals that happened in this tick.
     ///
     /// Stored as an entity reference and a list of [`FnsId`] references.
-    removals: Vec<EntityRemovals>,
+    removals: Vec<EntityRanges<FnsId>>,
 
     /// Indicates that an entity has been written since the
     /// last call of [`Self::start_entity_removals`].
@@ -49,21 +55,22 @@ pub(crate) struct Updates {
 
     /// Component insertions or mutations that happened in this tick.
     ///
-    /// Serialized as a list of pairs of entity chunk and multiple chunks with changed components.
-    /// Components are stored in multiple chunks because newly connected clients may need to serialize all components,
-    /// while previously connected clients only need the components spawned during this tick.
+    /// Stored as an entity reference and a list of [`ComponentRef`] references.
     ///
     /// Usually mutations are stored in [`Mutations`], but if an entity has any insertions or removal,
-    /// or the entity just became visible for a client, we serialize it as part of the update message to keep entity updates atomic.
-    changes: Vec<EntityRanges>,
+    /// or the entity just became visible for a client, we include it in the update message to keep entity updates atomic.
+    changes: Vec<EntityRanges<ComponentRef>>,
 
     /// Components written in [`Self::changes`].
     changed_components: ComponentMask,
 
-    /// Diff cursors written for the current entity in [`Self::changes`].
-    changed_diff_cursors: DiffCursors,
+    /// Reliable tick updates to commit to [`ClientTicks`] when this message is packed.
+    ///
+    /// Tracked separately from [`Self::changes`] so entities with only removals also advance
+    /// their acknowledged ticks and clear `has_removals`.
+    tick_updates: Vec<(Entity, ComponentMask)>,
 
-    /// Indicates that an entity has been written since the
+    /// Indicates that an entity has been added since the
     /// last call of [`Self::start_entity_changes`].
     changed_entity_added: bool,
 }
@@ -99,9 +106,9 @@ impl Updates {
 
     /// Adds an entity reference for removals.
     pub(crate) fn add_removals_entity(&mut self, entity: Entity) {
-        self.removals.push(EntityRemovals {
+        self.removals.push(EntityRanges {
             entity,
-            fns_ids: Default::default(),
+            data: Default::default(),
         });
         self.removals_entity_added = true;
     }
@@ -114,33 +121,19 @@ impl Updates {
             .last_mut()
             .expect("entity should be written before adding removals");
 
-        removals.fns_ids.push(fns_id);
+        removals.data.push(fns_id);
     }
 
-    /// Updates internal state to start writing changed components for an entity.
+    /// Updates internal state to start collecting changed components for an entity.
     ///
-    /// Entities and their data are written lazily during the iteration.
+    /// Entities and their components are recorded lazily during the iteration.
     /// See [`Self::add_changed_entity`] and [`Self::add_inserted_component`].
     pub(crate) fn start_entity_changes(&mut self) {
         debug_assert!(
             self.changed_components.is_empty(),
             "changed components should be taken before next entity is written"
         );
-        debug_assert!(
-            self.changed_diff_cursors.is_empty(),
-            "diff cursors should be taken before next entity is written"
-        );
         self.changed_entity_added = false;
-    }
-
-    /// Discards any partial entity changes written since [`Self::start_entity_changes`].
-    pub(crate) fn discard_entity_changes(&mut self) {
-        if self.changed_entity_added {
-            self.changes.pop();
-            self.changed_entity_added = false;
-        }
-        self.changed_components = Default::default();
-        self.changed_diff_cursors.clear();
     }
 
     /// Returns `true` if [`Self::add_changed_entity`] were called since the last
@@ -149,8 +142,8 @@ impl Updates {
         self.changed_entity_added
     }
 
-    /// Adds an entity chunk for insertions and mutations.
-    pub(crate) fn add_changed_entity(&mut self, entity: Range<usize>) {
+    /// Adds an entity reference for insertions and mutations.
+    pub(crate) fn add_changed_entity(&mut self, entity: Entity) {
         self.changes.push(EntityRanges {
             entity,
             data: Default::default(),
@@ -158,32 +151,22 @@ impl Updates {
         self.changed_entity_added = true;
     }
 
-    /// Adds a component chunk to the last added entity from [`Self::add_changed_entity`].
-    pub(crate) fn add_inserted_component(
-        &mut self,
-        component: Range<usize>,
-        index: ComponentIndex,
-        diff_cursor: Option<DiffIndex>,
-    ) {
+    /// Adds a component snapshot reference to the last added entity from [`Self::add_changed_entity`].
+    pub(crate) fn add_inserted_component(&mut self, component: ComponentIndex) {
         debug_assert!(self.changed_entity_added);
         let changes = self
             .changes
             .last_mut()
             .expect("entity should be written before adding insertions");
 
-        changes.add_data(component);
-        self.changed_components.insert(index);
-        if let Some(cursor) = diff_cursor {
-            self.changed_diff_cursors.push((index, cursor));
-        }
+        changes.add_data(ComponentRef::Snapshot(component));
+        self.changed_components.insert(component);
     }
 
-    /// Takes last mutated entity with its component chunks from the mutate message.
+    /// Takes last mutated entity with its component references from the mutate message.
     pub(crate) fn take_added_entity(&mut self, mutations: &mut Mutations) {
         debug_assert!(mutations.entity_added());
         let entity_mutations = mutations.pop().expect("entity should be written");
-        self.changed_diff_cursors
-            .extend(entity_mutations.diff_cursors);
 
         if !self.changed_entity_added {
             self.changes.push(entity_mutations.ranges);
@@ -191,18 +174,18 @@ impl Updates {
             let changes = self.changes.last_mut().expect("entity should be written");
             debug_assert_eq!(entity_mutations.ranges.entity, changes.entity);
             changes.extend(&entity_mutations.ranges);
-            self.changed_components |= &entity_mutations.components;
         }
+        self.changed_components |= &entity_mutations.components;
     }
 
-    /// Takes all changed components for the last changed entity that was written.
-    pub(crate) fn take_changed_components(&mut self) -> ComponentMask {
-        mem::take(&mut self.changed_components)
+    /// Records the pending component mask for `entity` to commit when packing.
+    pub(crate) fn add_tick_update(&mut self, entity: Entity) {
+        self.tick_updates
+            .push((entity, mem::take(&mut self.changed_components)));
     }
 
-    /// Takes the diff cursors for the last changed entity that was written.
-    pub(crate) fn take_changed_diff_cursors(&mut self) -> DiffCursors {
-        mem::take(&mut self.changed_diff_cursors)
+    pub(crate) fn changes(&self) -> &[EntityRanges<ComponentRef>] {
+        &self.changes
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -213,7 +196,7 @@ impl Updates {
     }
 
     /// Serializes shared mappings, despawns, and removals referenced by this client's updates.
-    pub(crate) fn serialize(&self, serialized: &mut SerializedData) -> Result<()> {
+    pub(crate) fn serialize_shared(&self, serialized: &mut SerializedData) -> Result<()> {
         for &(entity, hash) in &self.mappings {
             serialized.write_cached_mapping(entity, hash)?;
         }
@@ -222,7 +205,7 @@ impl Updates {
         }
         for removals in &self.removals {
             serialized.write_cached_entity(removals.entity)?;
-            for &fns_id in &removals.fns_ids {
+            for &fns_id in &removals.data {
                 serialized.write_cached_fns_id(fns_id)?;
             }
         }
@@ -300,7 +283,7 @@ impl Updates {
                     message_size += self
                         .changes
                         .iter()
-                        .map(EntityRanges::size)
+                        .map(|changes| changes.size(serialized))
                         .sum::<Result<usize>>()?;
                 }
                 _ => unreachable!("iteration should yield only named flags"),
@@ -344,7 +327,7 @@ impl Updates {
                             &removals.data_size(serialized),
                             &mut message,
                         )?;
-                        for &fns_id in &removals.fns_ids {
+                        for &fns_id in &removals.data {
                             message.extend_from_slice(&serialized[serialized.fns_id_range(fns_id)]);
                         }
                     }
@@ -352,10 +335,16 @@ impl Updates {
                 UpdateFlags::CHANGES => {
                     // Changes are always last, don't write len for it.
                     for changes in &self.changes {
-                        message.extend_from_slice(&serialized[changes.entity.clone()]);
-                        postcard_utils::to_extend_mut(&changes.data_size(), &mut message)?;
-                        for component in &changes.data {
-                            message.extend_from_slice(&serialized[component.clone()]);
+                        message.extend_from_slice(
+                            &serialized[serialized.entity_range(changes.entity)],
+                        );
+                        postcard_utils::to_extend_mut(
+                            &changes.data_size(serialized),
+                            &mut message,
+                        )?;
+                        for &component in &changes.data {
+                            let (range, _) = serialized.resolve_ref(changes.entity, component);
+                            message.extend_from_slice(&serialized[range]);
                         }
                     }
                 }
@@ -392,6 +381,68 @@ impl Updates {
         flags
     }
 
+    /// Discards planned changes, mappings, and tick updates for entities in `failed`,
+    /// pushing removed entities to `pending` for retry on the next pass.
+    pub(crate) fn discard_entities(&mut self, failed: &EntityHashSet, pending: &mut Vec<Entity>) {
+        let mut removed: SmallVec<[Entity; 4]> = SmallVec::new();
+        self.changes.retain(|changes| {
+            if failed.contains(&changes.entity) {
+                removed.push(changes.entity);
+                false
+            } else {
+                true
+            }
+        });
+        if !removed.is_empty() {
+            self.mappings
+                .retain(|(entity, _)| !removed.contains(entity));
+            self.tick_updates
+                .retain(|(entity, _)| !removed.contains(entity));
+            pending.extend(removed);
+        }
+    }
+
+    /// Commits reliable ticks and diff cursors for entities updated in this pass.
+    pub(crate) fn commit_ticks(
+        &mut self,
+        holders: &mut EntityHolders,
+        ticks: &mut ClientTicks,
+        index: ClientIndex,
+        server_tick: RepliconTick,
+        serialized: &SerializedData,
+    ) {
+        for (entity, components) in self.tick_updates.drain(..) {
+            let entity_ticks = match ticks.entity_ticks_mut(entity) {
+                Some(entity_ticks) => {
+                    entity_ticks.server_tick = server_tick;
+                    entity_ticks.components |= &components;
+                    entity_ticks
+                }
+                None => holders.hold(
+                    ticks,
+                    index,
+                    entity,
+                    EntityTicks::new(server_tick, 0, components),
+                ),
+            };
+
+            entity_ticks.has_removals = false;
+        }
+
+        // Advance diff cursors immediately since update messages are reliable and the client
+        // applies this update message before mutations that depend on its tick.
+        for changes in &self.changes {
+            let entity_ticks = ticks
+                .entity_ticks_mut(changes.entity)
+                .expect("updated entity should be held after committing tick updates");
+            for &component in &changes.data {
+                if let (_, Some(cursor)) = serialized.resolve_ref(changes.entity, component) {
+                    entity_ticks.set_diff_cursor(component.component_index(), cursor);
+                }
+            }
+        }
+    }
+
     /// Clears all chunks.
     ///
     /// Keeps allocated memory for reuse.
@@ -400,31 +451,9 @@ impl Updates {
         self.despawns.clear();
         self.changes.clear();
         self.removals.clear();
+        self.tick_updates.clear();
         self.changed_components = Default::default();
-        self.changed_diff_cursors.clear();
         self.changed_entity_added = false;
-    }
-}
-
-/// Component removals for an entity, stored as references until serialization.
-struct EntityRemovals {
-    entity: Entity,
-    // Entities usually don't have a lot of removed components at the same time.
-    fns_ids: SmallVec<[FnsId; 4]>,
-}
-
-impl EntityRemovals {
-    fn size(&self, serialized: &SerializedData) -> Result<usize> {
-        let data_size = self.data_size(serialized);
-        let len_size = serialized_size(&data_size)?;
-        Ok(serialized.entity_range(self.entity).len() + len_size + data_size)
-    }
-
-    fn data_size(&self, serialized: &SerializedData) -> usize {
-        self.fns_ids
-            .iter()
-            .map(|&fns_id| serialized.fns_id_range(fns_id).len())
-            .sum()
     }
 }
 
@@ -471,11 +500,11 @@ mod tests {
 
         let mut serialized = SerializedData::default();
         let tick_range = serialized.write_cached_tick(RepliconTick::new(1)).unwrap();
-        updates_a.serialize(&mut serialized).unwrap();
+        updates_a.serialize_shared(&mut serialized).unwrap();
         let after_first = serialized.len();
         assert!(after_first > tick_range.end);
 
-        updates_b.serialize(&mut serialized).unwrap();
+        updates_b.serialize_shared(&mut serialized).unwrap();
         assert_eq!(serialized.len(), after_first);
 
         let mut messages = ServerMessages::default();
@@ -528,7 +557,7 @@ mod tests {
 
         let mut serialized = SerializedData::default();
         let tick_range = serialized.write_cached_tick(RepliconTick::new(7)).unwrap();
-        all.serialize(&mut serialized).unwrap();
+        all.serialize_shared(&mut serialized).unwrap();
 
         let mut messages = ServerMessages::default();
         let userdata = ReplicationUserdata::default();

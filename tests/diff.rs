@@ -497,6 +497,150 @@ fn snapshot_merged_with_removal() {
     assert_eq!(points.applied_diffs, 1);
 }
 
+#[test]
+fn shared_diff_same_cursor() {
+    let mut server_app = App::new();
+    let mut client_app1 = App::new();
+    let mut client_app2 = App::new();
+    for app in [&mut server_app, &mut client_app1, &mut client_app2] {
+        app.add_plugins((
+            MinimalPlugins,
+            StatesPlugin,
+            RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+        ))
+        .replicate_diff::<Points>()
+        .finish();
+    }
+
+    server_app.connect_client(&mut client_app1);
+    server_app.connect_client(&mut client_app2);
+
+    let server_entity = server_app
+        .world_mut()
+        .spawn((Replicated, Points::new(vec![0])))
+        .id();
+
+    server_app.update();
+    for app in [&mut client_app1, &mut client_app2] {
+        server_app.exchange_with_client(app);
+        app.update();
+        server_app.exchange_with_client(app);
+
+        let mut points_query = app.world_mut().query::<&Points>();
+        let points = points_query.single(app.world()).unwrap();
+        assert_eq!(points.values, [0]);
+        assert_eq!(points.applied_diffs, 0);
+    }
+
+    server_app
+        .world_mut()
+        .entity_mut(server_entity)
+        .apply_diff::<Points>(AddPoint(1))
+        .unwrap();
+
+    server_app.update();
+    for app in [&mut client_app1, &mut client_app2] {
+        server_app.exchange_with_client(app);
+        app.update();
+        server_app.exchange_with_client(app);
+
+        let mut points_query = app.world_mut().query::<&Points>();
+        let points = points_query.single(app.world()).unwrap();
+        assert_eq!(points.values, [0, 1]);
+        assert_eq!(points.applied_diffs, 1);
+    }
+
+    let mut entity = server_app.world_mut().entity_mut(server_entity);
+    entity.apply_diff::<Points>(AddPoint(2)).unwrap();
+    entity.apply_diff::<Points>(AddPoint(3)).unwrap();
+
+    server_app.update();
+    for app in [&mut client_app1, &mut client_app2] {
+        server_app.exchange_with_client(app);
+        app.update();
+
+        let mut points_query = app.world_mut().query::<&Points>();
+        let points = points_query.single(app.world()).unwrap();
+        assert_eq!(points.values, [0, 1, 2, 3]);
+        assert_eq!(points.applied_diffs, 3);
+    }
+}
+
+#[test]
+fn diverged_cursors_per_client() {
+    let mut server_app = App::new();
+    let mut client_app1 = App::new();
+    let mut client_app2 = App::new();
+    for app in [&mut server_app, &mut client_app1, &mut client_app2] {
+        app.add_plugins((
+            MinimalPlugins,
+            StatesPlugin,
+            RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+        ))
+        .replicate_diff::<Points>()
+        .finish();
+    }
+
+    server_app.connect_client(&mut client_app1);
+    server_app.connect_client(&mut client_app2);
+
+    let server_entity = server_app
+        .world_mut()
+        .spawn((Replicated, Points::new(vec![0])))
+        .id();
+
+    server_app.update();
+    for app in [&mut client_app1, &mut client_app2] {
+        server_app.exchange_with_client(app);
+        app.update();
+        server_app.exchange_with_client(app);
+
+        let mut points_query = app.world_mut().query::<&Points>();
+        let points = points_query.single(app.world()).unwrap();
+        assert_eq!(points.values, [0]);
+        assert_eq!(points.applied_diffs, 0);
+    }
+
+    server_app
+        .world_mut()
+        .entity_mut(server_entity)
+        .apply_diff::<Points>(AddPoint(1))
+        .unwrap();
+
+    server_app.update();
+
+    // Deliver and acknowledge only for the first client; drop the second client's packet.
+    server_app.exchange_with_client(&mut client_app1);
+    client_app1.update();
+    server_app.exchange_with_client(&mut client_app1);
+    {
+        let mut points_query = client_app1.world_mut().query::<&Points>();
+        let points = points_query.single(client_app1.world()).unwrap();
+        assert_eq!(points.values, [0, 1]);
+        assert_eq!(points.applied_diffs, 1);
+    }
+
+    let mut messages = server_app.world_mut().resource_mut::<ServerMessages>();
+    assert_eq!(messages.drain_sent().len(), 1);
+
+    server_app
+        .world_mut()
+        .entity_mut(server_entity)
+        .apply_diff::<Points>(AddPoint(2))
+        .unwrap();
+
+    server_app.update();
+    for app in [&mut client_app1, &mut client_app2] {
+        server_app.exchange_with_client(app);
+        app.update();
+
+        let mut points_query = app.world_mut().query::<&Points>();
+        let points = points_query.single(app.world()).unwrap();
+        assert_eq!(points.values, [0, 1, 2]);
+        assert_eq!(points.applied_diffs, 2);
+    }
+}
+
 #[derive(Component, Deserialize, Serialize)]
 struct Marker;
 

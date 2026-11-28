@@ -1,10 +1,13 @@
 use core::{mem, ops::Range, time::Duration};
 
-use bevy::prelude::*;
+use bevy::{ecs::entity::EntityHashSet, prelude::*};
 use log::trace;
 use postcard::experimental::{max_size::MaxSize, serialized_size};
 
-use super::{entity_ranges::EntityRanges, serialized_data::SerializedData};
+use super::{
+    entity_ranges::EntityRanges,
+    serialized_data::{ComponentRef, SerializedData},
+};
 use crate::{
     postcard_utils,
     prelude::*,
@@ -15,15 +18,15 @@ use crate::{
             client_ticks::{ClientTicks, DiffCursors, MutateInfo, MutatedEntityInfo},
             message_flags::MutateFlags,
             mutate_index::MutateIndex,
-            registry::{ComponentIndex, component_mask::ComponentMask},
+            registry::component_mask::ComponentMask,
         },
     },
 };
 
 /// Component mutations for the current tick.
 ///
-/// The data is serialized manually and stored in the form of ranges
-/// from [`SerializedData`].
+/// Entities and components are stored as references and resolved to byte ranges
+/// from [`SerializedData`] when packing.
 ///
 /// Can be packed into messages using [`Self::send`].
 #[derive(Component, Default)]
@@ -58,21 +61,14 @@ impl Mutations {
         self.entity_location.is_some()
     }
 
-    /// Adds an entity chunk.
-    pub(crate) fn add_entity(
-        &mut self,
-        entity: Entity,
-        graph_index: Option<usize>,
-        entity_range: Range<usize>,
-    ) {
+    /// Adds an entity reference.
+    pub(crate) fn add_entity(&mut self, entity: Entity, graph_index: Option<usize>) {
         let mutations = EntityMutations {
-            entity,
             ranges: EntityRanges {
-                entity: entity_range,
+                entity,
                 data: Default::default(),
             },
             components: Default::default(),
-            diff_cursors: Default::default(),
         };
 
         match graph_index {
@@ -87,8 +83,8 @@ impl Mutations {
         };
     }
 
-    /// Adds a component chunk to the last added entity from [`Self::add_entity`].
-    pub(crate) fn add_component(&mut self, component: Range<usize>) {
+    /// Adds a component reference to the last added entity from [`Self::add_entity`].
+    pub(crate) fn add_component(&mut self, component: ComponentRef) {
         let mutations = self
             .entity_location
             .and_then(|location| match location {
@@ -100,19 +96,6 @@ impl Mutations {
         mutations.ranges.add_data(component);
     }
 
-    /// Adds the diff cursor serialized for component.
-    pub(crate) fn add_diff_cursor(&mut self, component: ComponentIndex, cursor: DiffIndex) {
-        let mutations = self
-            .entity_location
-            .and_then(|location| match location {
-                EntityLocation::Related { index } => self.related[index].last_mut(),
-                EntityLocation::Standalone => self.standalone.last_mut(),
-            })
-            .expect("entity should be written before adding diff cursors");
-
-        mutations.diff_cursors.push((component, cursor));
-    }
-
     /// Removes last added entity from [`Self::add_entity`] and returns it.
     pub(crate) fn pop(&mut self) -> Option<EntityMutations> {
         self.entity_location
@@ -121,6 +104,34 @@ impl Mutations {
                 EntityLocation::Related { index } => self.related[index].pop(),
                 EntityLocation::Standalone => self.standalone.pop(),
             })
+    }
+
+    pub(crate) fn iter_entities(&self) -> impl Iterator<Item = &EntityRanges<ComponentRef>> {
+        self.related
+            .iter()
+            .flatten()
+            .chain(&self.standalone)
+            .map(|mutations| &mutations.ranges)
+    }
+
+    /// Discards planned mutations for entities in `failed`, pushing removed entities
+    /// to `pending` for retry on the next pass.
+    pub(crate) fn discard_entities(&mut self, failed: &EntityHashSet, pending: &mut Vec<Entity>) {
+        let mut retain_vec = |entities: &mut Vec<EntityMutations>| {
+            entities.retain(|mutations| {
+                let entity = mutations.ranges.entity;
+                if failed.contains(&entity) {
+                    pending.push(entity);
+                    false
+                } else {
+                    true
+                }
+            });
+        };
+        for group in &mut self.related {
+            retain_vec(group);
+        }
+        retain_vec(&mut self.standalone);
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -181,7 +192,7 @@ impl Mutations {
         for chunk in chunks.iter_mut() {
             let mut mutations_size = 0;
             for mutations in &mut *chunk {
-                mutations_size += mutations.ranges.size()?;
+                mutations_size += mutations.ranges.size(serialized)?;
             }
 
             // Try to pack back first, then try to pack forward.
@@ -209,10 +220,19 @@ impl Mutations {
 
             mutate_info
                 .entities
-                .extend(chunk.iter_mut().map(|mutations| MutatedEntityInfo {
-                    entity: mutations.entity,
-                    components: mem::take(&mut mutations.components),
-                    diff_cursors: mem::take(&mut mutations.diff_cursors),
+                .extend(chunk.iter_mut().map(|mutations| {
+                    let entity = mutations.ranges.entity;
+                    let mut diff_cursors = DiffCursors::new();
+                    for &component in &mutations.ranges.data {
+                        if let (_, Some(cursor)) = serialized.resolve_ref(entity, component) {
+                            diff_cursors.push((component.component_index(), cursor));
+                        }
+                    }
+                    MutatedEntityInfo {
+                        entity,
+                        components: mem::take(&mut mutations.components),
+                        diff_cursors,
+                    }
                 }));
             chunks_range.end += 1;
             body_size += mutations_size;
@@ -269,10 +289,16 @@ impl Mutations {
                 postcard_utils::to_extend_mut(&split_buffer.len(), &mut message)?;
             }
             for mutations in chunks.iter_flatten(split.chunks_range.clone()) {
-                message.extend_from_slice(&serialized[mutations.ranges.entity.clone()]);
-                postcard_utils::to_extend_mut(&mutations.ranges.data_size(), &mut message)?;
-                for component in &mutations.ranges.data {
-                    message.extend_from_slice(&serialized[component.clone()]);
+                message.extend_from_slice(
+                    &serialized[serialized.entity_range(mutations.ranges.entity)],
+                );
+                postcard_utils::to_extend_mut(
+                    &mutations.ranges.data_size(serialized),
+                    &mut message,
+                )?;
+                for &component in &mutations.ranges.data {
+                    let (range, _) = serialized.resolve_ref(mutations.ranges.entity, component);
+                    message.extend_from_slice(&serialized[range]);
                 }
             }
 
@@ -302,30 +328,18 @@ impl Mutations {
 
 /// Mutations data for [`Mutations::related`] and [`Mutations::standalone`].
 pub(crate) struct EntityMutations {
-    /// Associated entity.
-    ///
-    /// Used to associate entities with the mutate message index that the client
-    /// needs to acknowledge to consider entity mutations received.
-    entity: Entity,
-
     /// Component mutations that happened in this tick.
     ///
-    /// Serialized as a list of pairs of entity chunk and multiple chunks with mutated components.
-    /// Components are stored in multiple chunks because some clients may acknowledge mutations,
-    /// while others may not.
-    pub(super) ranges: EntityRanges,
+    /// Stored as an entity reference and a list of [`ComponentRef`] references.
+    ///
+    /// Also used to associate entities with the mutate message index that the client
+    /// needs to acknowledge to consider entity mutations received.
+    pub(super) ranges: EntityRanges<ComponentRef>,
 
     /// Components written in [`Self::ranges`].
     ///
-    /// Like [`Self::entity`], used for later component acknowledgement.
+    /// Like the entity reference, used for later component acknowledgement.
     pub(super) components: ComponentMask,
-
-    /// Diff cursors represented by the serialized component ranges.
-    ///
-    /// When the client ACKs this mutation message, these cursors become the last
-    /// acknowledged diff indices for their components. Future mutations can then
-    /// include only diffs after these indices.
-    pub(super) diff_cursors: DiffCursors,
 }
 
 #[derive(Clone, Copy)]
@@ -407,9 +421,21 @@ fn can_pack(message_size: usize, add: usize, mtu: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use serde::{Deserialize, Serialize};
+
     use super::*;
+    use crate::shared::replication::registry::{ComponentIndex, ReplicationRegistry};
 
     const MAX_SIZE: usize = 1200;
+
+    #[derive(Component, Deserialize, Serialize)]
+    struct Dummy;
+
+    fn test_component_index() -> ComponentIndex {
+        let mut world = World::new();
+        let mut registry = ReplicationRegistry::default();
+        registry.init_component_fns::<Dummy>(&mut world).0
+    }
 
     #[test]
     fn packing() {
@@ -472,20 +498,40 @@ mod tests {
         standalone: [usize; M],
         track_mutate_messages: bool,
     ) -> usize {
+        let component_index = test_component_index();
         let mut serialized = SerializedData::default();
         let mut messages = ServerMessages::default();
         let mut mutations = Mutations::default();
 
         mutations.reset(related.len());
 
+        let mut next_entity = 1u32;
         for (index, &entities) in related.iter().enumerate() {
             for &mutations_size in entities {
-                write_entity(&mut mutations, &mut serialized, Some(index), mutations_size);
+                let entity = Entity::from_raw_u32(next_entity).unwrap();
+                next_entity += 1;
+                write_entity(
+                    &mut mutations,
+                    &mut serialized,
+                    entity,
+                    component_index,
+                    Some(index),
+                    mutations_size,
+                );
             }
         }
 
         for &mutations_size in &standalone {
-            write_entity(&mut mutations, &mut serialized, None, mutations_size);
+            let entity = Entity::from_raw_u32(next_entity).unwrap();
+            next_entity += 1;
+            write_entity(
+                &mut mutations,
+                &mut serialized,
+                entity,
+                component_index,
+                None,
+                mutations_size,
+            );
         }
 
         mutations
@@ -512,6 +558,8 @@ mod tests {
     fn write_entity(
         mutations: &mut Mutations,
         serialized: &mut SerializedData,
+        entity: Entity,
+        component_index: ComponentIndex,
         graph_index: Option<usize>,
         mutations_size: usize,
     ) {
@@ -520,8 +568,10 @@ mod tests {
         serialized.resize(start + mutations_size, 0);
 
         let entity_size = start + 4;
+        serialized.insert_mock_entity(entity, start..entity_size);
+        serialized.insert_mock_component(entity, component_index, entity_size..serialized.len());
         mutations.start_entity();
-        mutations.add_entity(Entity::PLACEHOLDER, graph_index, start..entity_size);
-        mutations.add_component(entity_size..serialized.len());
+        mutations.add_entity(entity, graph_index);
+        mutations.add_component(ComponentRef::Snapshot(component_index));
     }
 }

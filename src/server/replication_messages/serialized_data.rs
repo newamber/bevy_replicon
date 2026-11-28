@@ -16,11 +16,13 @@ use crate::{
 /// copied into each message. This allows multiple messages to point to the same
 /// serialized data.
 ///
-/// Values that several messages may share are memoized per send pass in the
-/// `cached_*` maps, so the same value is serialized only once per pass, whichever
-/// system writes it first. Packing reads the memoized byte ranges back out
-/// through `*_range` lookups. [`Self::clear`] empties the buffer and all memo
-/// maps.
+/// Values that several messages may share, including component snapshots and
+/// per-cursor component diffs, are memoized per send pass in the buffer's
+/// lookup maps, so each distinct value is serialized only once per pass.
+/// Packing reads shared byte ranges back out through `*_range` lookups and
+/// resolves planned [`ComponentRef`] entries (bytes and resulting diff cursor)
+/// through [`Self::resolve_ref`]. [`Self::clear`] empties the buffer and all
+/// memo maps.
 ///
 /// See [`Updates`](super::updates::Updates) and
 /// [`Mutations`](super::mutations::Mutations).
@@ -30,6 +32,7 @@ pub(crate) struct SerializedData {
     bytes: Vec<u8>,
     entities: EntityHashMap<Range<usize>>,
     components: HashMap<(Entity, ComponentIndex), CachedComponent>,
+    diffs: HashMap<(Entity, ComponentIndex, DiffIndex), CachedComponent>,
     fns_ids: HashMap<FnsId, Range<usize>>,
     ticks: HashMap<RepliconTick, Range<usize>>,
     mappings: EntityHashMap<Range<usize>>,
@@ -52,9 +55,8 @@ impl SerializedData {
 
     /// Writes a component snapshot, or returns the cached range from this pass.
     ///
-    /// Returns the range and whether the component was actually serialized. A cache
-    /// hit also restores the diff cursor produced by the first serialization, so
-    /// every client records the same cursor for the shared snapshot.
+    /// Returns the range and whether the component was actually serialized. Any
+    /// resulting diff cursor is stored for [`Self::resolve_ref`].
     pub(crate) fn write_cached_component(
         &mut self,
         ctx: &mut SerializeCtx,
@@ -63,7 +65,6 @@ impl SerializedData {
         component: &mut ErasedComponent,
     ) -> Result<(Range<usize>, bool)> {
         if let Some(cached) = self.components.get(&(entity, component_index)) {
-            ctx.diff_cursor = cached.diff_cursor;
             return Ok((cached.range.clone(), false));
         }
 
@@ -71,6 +72,34 @@ impl SerializedData {
         let range = self.write_component(ctx, component)?;
         self.components.insert(
             (entity, component_index),
+            CachedComponent {
+                range: range.clone(),
+                diff_cursor: ctx.diff_cursor,
+            },
+        );
+        Ok((range, true))
+    }
+
+    /// Writes a component diff from `in_cursor`, or returns the cached range from this pass.
+    ///
+    /// Returns the range and whether the diff was actually serialized. Any
+    /// resulting diff cursor is stored for [`Self::resolve_ref`].
+    pub(crate) fn write_cached_diff(
+        &mut self,
+        ctx: &mut SerializeCtx,
+        entity: Entity,
+        component_index: ComponentIndex,
+        in_cursor: DiffIndex,
+        component: &mut ErasedComponent,
+    ) -> Result<(Range<usize>, bool)> {
+        if let Some(cached) = self.diffs.get(&(entity, component_index, in_cursor)) {
+            return Ok((cached.range.clone(), false));
+        }
+
+        ctx.diff_cursor = Some(in_cursor);
+        let range = self.write_component(ctx, component)?;
+        self.diffs.insert(
+            (entity, component_index, in_cursor),
             CachedComponent {
                 range: range.clone(),
                 diff_cursor: ctx.diff_cursor,
@@ -137,7 +166,27 @@ impl SerializedData {
             .clone()
     }
 
-    pub(crate) fn write_component(
+    /// Resolves a planned [`ComponentRef`] to its serialized byte range and any resulting diff
+    /// cursor recorded during serialization.
+    pub(crate) fn resolve_ref(
+        &self,
+        entity: Entity,
+        component: ComponentRef,
+    ) -> (Range<usize>, Option<DiffIndex>) {
+        let cached = match component {
+            ComponentRef::Snapshot(component_index) => self
+                .components
+                .get(&(entity, component_index))
+                .expect("referenced component snapshot should be serialized before packing"),
+            ComponentRef::Diff(component_index, in_cursor) => self
+                .diffs
+                .get(&(entity, component_index, in_cursor))
+                .expect("referenced component diff should be serialized before packing"),
+        };
+        (cached.range.clone(), cached.diff_cursor)
+    }
+
+    fn write_component(
         &mut self,
         ctx: &mut SerializeCtx,
         component: &mut ErasedComponent,
@@ -190,7 +239,10 @@ impl SerializedData {
     ) -> Result<Range<usize>> {
         let start = self.bytes.len();
 
-        write(&mut self.bytes)?;
+        if let Err(err) = write(&mut self.bytes) {
+            self.bytes.truncate(start);
+            return Err(err);
+        }
 
         let end = self.bytes.len();
         Ok(start..end)
@@ -203,13 +255,52 @@ impl SerializedData {
         self.bytes.clear();
         self.entities.clear();
         self.components.clear();
+        self.diffs.clear();
         self.fns_ids.clear();
         self.ticks.clear();
         self.mappings.clear();
     }
+
+    #[cfg(test)]
+    pub(crate) fn insert_mock_entity(&mut self, entity: Entity, range: Range<usize>) {
+        self.entities.insert(entity, range);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_mock_component(
+        &mut self,
+        entity: Entity,
+        component_index: ComponentIndex,
+        range: Range<usize>,
+    ) {
+        self.components.insert(
+            (entity, component_index),
+            CachedComponent {
+                range,
+                diff_cursor: None,
+            },
+        );
+    }
 }
 
-/// Cached snapshot bytes and the cursor needed to track their delivery for each client.
+/// Reference to a component serialization planned for an entity during a send pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ComponentRef {
+    /// Full component snapshot (no diff base cursor).
+    Snapshot(ComponentIndex),
+    /// Diff serialization starting from the client's acknowledged cursor.
+    Diff(ComponentIndex, DiffIndex),
+}
+
+impl ComponentRef {
+    pub(crate) fn component_index(self) -> ComponentIndex {
+        match self {
+            Self::Snapshot(index) | Self::Diff(index, _) => index,
+        }
+    }
+}
+
+/// Cached component snapshot or diff bytes and the resulting diff cursor for tracking delivery.
 struct CachedComponent {
     range: Range<usize>,
     diff_cursor: Option<DiffIndex>,

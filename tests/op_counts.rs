@@ -5,7 +5,7 @@
 //! re-evaluations ([`ClientPending::reevaluate_all`]), visibility changes, unacknowledged mutations
 //! ([`ClientPending::entities`]); and per-entity sources (`changed` / `structural` / `new`
 //! against `EntityHolders`) instead of testing every entity against every client. A pair
-//! re-enumerated by a second source is deduplicated inside `collect_pair`, which still
+//! re-enumerated by a second source is deduplicated inside `plan_pair`, which still
 //! counts as a pair evaluation plus one ticks lookup but no visibility lookup.
 
 use bevy::{ecs::entity_disabling::Disabled, prelude::*, state::app::StatesPlugin};
@@ -96,7 +96,7 @@ fn idle_pass_scans_without_pairs() {
 }
 
 #[test]
-fn diffs_serialize_per_client() {
+fn diffs_serialize_once_per_cursor() {
     let mut app = server_app();
     let entity = app.world_mut().spawn((Replicated, Points(Vec::new()))).id();
     for _ in 0..3 {
@@ -111,9 +111,123 @@ fn diffs_serialize_per_client() {
     app.update();
     let ops = *app.world().resource::<ReplicationOps>();
 
-    // Snapshots are cached across clients, diffs are serialized again for every client.
+    // Both snapshots and diffs with the same cursor are cached across clients.
     assert_eq!(ops.snapshot_serializations, 0);
-    assert_eq!(ops.diff_serializations, 3);
+    assert_eq!(ops.diff_serializations, 1);
+}
+
+#[test]
+fn diffs_serialize_per_distinct_cursor() {
+    let mut server = App::new();
+    server
+        .add_plugins((
+            MinimalPlugins,
+            StatesPlugin,
+            RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+        ))
+        .replicate_diff::<Points>()
+        .finish();
+
+    let mut clients = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let mut client = App::new();
+        client
+            .add_plugins((
+                MinimalPlugins,
+                StatesPlugin,
+                RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+            ))
+            .replicate_diff::<Points>()
+            .finish();
+        server.connect_client(&mut client);
+        clients.push(client);
+    }
+
+    let entity = server
+        .world_mut()
+        .spawn((Replicated, Points(Vec::new())))
+        .id();
+
+    // Initial snapshot is serialized once and shared across all 3 clients.
+    server.update();
+    let ops = *server.world().resource::<ReplicationOps>();
+    assert_eq!(ops.snapshot_serializations, 1);
+    assert_eq!(ops.diff_serializations, 0);
+    exchange_all(&mut server, &mut clients);
+
+    // All 3 clients share the same cursor, so the diff is serialized once.
+    server
+        .world_mut()
+        .entity_mut(entity)
+        .apply_diff::<Points>(AddPoint(1))
+        .unwrap();
+    server.update();
+    let ops = *server.world().resource::<ReplicationOps>();
+    assert_eq!(ops.snapshot_serializations, 0);
+    assert_eq!(ops.diff_serializations, 1);
+
+    // Deliver and ACK only for client 0; drop the packets for clients 1 and 2.
+    server.exchange_with_client(&mut clients[0]);
+    clients[0].update();
+    server.exchange_with_client(&mut clients[0]);
+    server
+        .world_mut()
+        .resource_mut::<ServerMessages>()
+        .drain_sent()
+        .for_each(drop);
+
+    // Client 0 has the new cursor while clients 1 and 2 share the old cursor:
+    // 2 distinct cursors produce 2 diff serializations.
+    server
+        .world_mut()
+        .entity_mut(entity)
+        .apply_diff::<Points>(AddPoint(2))
+        .unwrap();
+    server.update();
+    let ops = *server.world().resource::<ReplicationOps>();
+    assert_eq!(ops.snapshot_serializations, 0);
+    assert_eq!(ops.diff_serializations, 2);
+}
+
+#[test]
+fn snapshots_dedup_across_sources() {
+    let mut app = server_app();
+    let bit = app
+        .world_mut()
+        .resource_scope(|world, mut filter_registry: Mut<FilterRegistry>| {
+            world.resource_scope(|world, mut registry: Mut<ReplicationRegistry>| {
+                filter_registry.register_scope::<Entity>(
+                    world,
+                    &mut registry,
+                    ScopeLifetime::WhileVisible,
+                )
+            })
+        });
+
+    let entity_vis = app.world_mut().spawn((Replicated, Value(0))).id();
+    let entity_shared = app.world_mut().spawn((Replicated, Value(0))).id();
+    let mut visibility = ClientVisibility::default();
+    visibility.set(entity_vis, bit, false);
+    let client_existing = app
+        .world_mut()
+        .spawn((ConnectedClient { max_size: 1200 }, visibility))
+        .id();
+    app.update();
+
+    // Combine new spawn, visibility regain, changed mutation, and new-client re-evaluation
+    // in one pass: 3 distinct `(entity, component)` pairs serialize 3 snapshots total.
+    app.world_mut().spawn((Replicated, Value(0)));
+    app.world_mut()
+        .get_mut::<ClientVisibility>(client_existing)
+        .unwrap()
+        .set(entity_vis, bit, true);
+    app.world_mut().get_mut::<Value>(entity_shared).unwrap().0 = 1;
+    app.world_mut().spawn(ConnectedClient { max_size: 1200 });
+    app.update();
+
+    let ops = *app.world().resource::<ReplicationOps>();
+    assert_eq!(ops.snapshot_serializations, 3);
+    assert_eq!(ops.diff_serializations, 0);
 }
 
 #[test]

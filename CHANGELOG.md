@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Send signature mappings together with the first send of an entity to a client instead of checking every client on every send pass.
 - Collect changes from candidate entity-client pairs instead of checking every changed entity against every client: changed entities are checked against the clients that hold them, and per-client work (re-sends, visibility changes, unacknowledged mutations) is tracked per client.
 - Visit only the clients that hold an entity when collecting component removals.
+- Serialize component snapshots and diffs once per entity after planning and share them between clients.
 
 ## [0.45.8] - 2026-11-24
 
