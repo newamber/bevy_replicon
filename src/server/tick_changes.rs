@@ -1,10 +1,10 @@
 //! Per-pass record of changed replicated entities.
 //!
-//! The scan in `collect_changes` records which entities changed and the last server tick at
-//! which each component was seen changing, while structural observers record entities that
-//! gained or lost replicated components. The send pass then enumerates candidate
-//! `(entity, client)` pairs from these sets instead of testing every entity against every
-//! client.
+//! The scan in `collect_changes` records which entities changed and stores the last server tick
+//! at which each component was seen changing on [`TicksTracked`], while structural observers
+//! record entities that gained or lost replicated components. The send pass then enumerates
+//! candidate `(entity, client)` pairs from these sets instead of testing every entity against
+//! every client.
 
 use bevy::{
     ecs::{change_detection::Tick, entity::EntityHashSet},
@@ -23,10 +23,10 @@ use crate::{prelude::*, shared::replication::registry::ComponentIndex};
 /// `changed`, `structural`, and `new` (along with `pending_release`). If a pass fails before
 /// reaching [`Self::end_pass`], `last_tick` does not advance and `changed`, `structural`, and
 /// `new` survive into the retry pass (where `changed` is cleared and rebuilt by the rescan,
-/// while `structural` and `new` persist until a pass completes). [`Self::views`] persists across
-/// passes so that clients can compare
-/// [`ClientTicks`](crate::shared::replication::client_ticks::ClientTicks) acknowledgment ticks
-/// against the tick at which each component last changed.
+/// while `structural` and `new` persist until a pass completes). Per-component last-changed
+/// server ticks persist across passes on each entity's [`TicksTracked`] component so clients
+/// can compare [`ClientTicks`](crate::shared::replication::client_ticks::ClientTicks)
+/// acknowledgment ticks against the tick at which each component last changed.
 #[derive(Resource, Default)]
 pub(crate) struct TickChanges {
     /// Change-detection tick of the last scan; `None` before the first pass.
@@ -55,10 +55,6 @@ pub(crate) struct TickChanges {
     /// failure.
     pub(crate) pending_release: EntityHashSet,
 
-    /// Per-entity change views indexed by `Entity::index`; stale slots are reinitialized when
-    /// the index is reused by another generation.
-    views: Vec<EntityView>,
-
     /// Monotonic send-pass counter used to deduplicate `(entity, client)` pairs.
     ///
     /// Starts at `0`; [`Self::begin_pass`] always returns a non-zero value.
@@ -72,46 +68,6 @@ impl TickChanges {
     pub(crate) fn begin_pass(&mut self) -> u64 {
         self.pass = self.pass.wrapping_add(1).max(1);
         self.pass
-    }
-
-    /// Records that the scan saw `component` changed on `entity`, stamped with `server_tick`.
-    pub(crate) fn record_changed(
-        &mut self,
-        entity: Entity,
-        component: ComponentIndex,
-        server_tick: RepliconTick,
-    ) {
-        let index = entity.index_u32() as usize;
-        if index >= self.views.len() {
-            self.views.resize_with(index + 1, EntityView::default);
-        }
-        let view = &mut self.views[index];
-        if view.entity != entity {
-            *view = EntityView::new(entity);
-        }
-        match view
-            .changed_at
-            .binary_search_by_key(&component, |(index, _)| *index)
-        {
-            Ok(position) => view.changed_at[position].1 = server_tick,
-            Err(position) => view.changed_at.insert(position, (component, server_tick)),
-        }
-    }
-
-    /// Returns the server tick at which the scan last saw `component` change on `entity`.
-    pub(crate) fn changed_at(
-        &self,
-        entity: Entity,
-        component: ComponentIndex,
-    ) -> Option<RepliconTick> {
-        let view = self.views.get(entity.index_u32() as usize)?;
-        if view.entity != entity {
-            return None;
-        }
-        view.changed_at
-            .binary_search_by_key(&component, |(index, _)| *index)
-            .ok()
-            .map(|position| view.changed_at[position].1)
     }
 
     /// Records that `entity` gained `Replicated` and schedules a one-time release of any
@@ -135,24 +91,104 @@ impl TickChanges {
     }
 }
 
-/// Which components the scan last saw change on one entity.
-struct EntityView {
-    entity: Entity,
+/// Per-entity record of the last server tick at which each replicated component was seen
+/// changing, and marker for entities tracked in
+/// [`ClientTicks`](crate::shared::replication::client_ticks::ClientTicks).
+///
+/// Marked as required for [`Replicated`] by [`ServerPlugin`](super::ServerPlugin). Stored on
+/// the entity so memory scales with replicated entities and is freed on despawn.
+///
+/// Despawned entities with [`Replicated`] are automatically removed from all [`ClientTicks`]
+/// during `collect_despawns`. If [`Replicated`] was removed before despawning, the despawn is
+/// not replicated, so `Despawn<TicksTracked>` cleans up [`ClientTicks`].
+#[derive(Component, Default)]
+pub(crate) struct TicksTracked {
     /// Last observed change tick per component, sorted by component index.
     changed_at: SmallVec<[(ComponentIndex, RepliconTick); 4]>,
 }
 
-impl EntityView {
-    fn new(entity: Entity) -> Self {
-        Self {
-            entity,
-            changed_at: Default::default(),
+impl TicksTracked {
+    /// Records that the scan saw `component` change on this entity, stamped with `server_tick`.
+    pub(crate) fn record_changed(&mut self, component: ComponentIndex, server_tick: RepliconTick) {
+        match self
+            .changed_at
+            .binary_search_by_key(&component, |(index, _)| *index)
+        {
+            Ok(position) => self.changed_at[position].1 = server_tick,
+            Err(position) => self.changed_at.insert(position, (component, server_tick)),
         }
+    }
+
+    /// Returns the server tick at which the scan last saw `component` change on this entity.
+    pub(crate) fn changed_at(&self, component: ComponentIndex) -> Option<RepliconTick> {
+        self.changed_at
+            .binary_search_by_key(&component, |(index, _)| *index)
+            .ok()
+            .map(|position| self.changed_at[position].1)
+    }
+
+    /// Clears all recorded component change ticks (used when the server stops and resets ticks).
+    pub(crate) fn clear(&mut self) {
+        self.changed_at.clear();
     }
 }
 
-impl Default for EntityView {
-    fn default() -> Self {
-        Self::new(Entity::PLACEHOLDER)
+#[cfg(test)]
+mod tests {
+    use serde::{Deserialize, Serialize};
+    use test_log::test;
+
+    use super::*;
+    use crate::shared::replication::registry::ReplicationRegistry;
+
+    #[derive(Component, Serialize, Deserialize)]
+    struct C0;
+    #[derive(Component, Serialize, Deserialize)]
+    struct C1;
+    #[derive(Component, Serialize, Deserialize)]
+    struct C2;
+    #[derive(Component, Serialize, Deserialize)]
+    struct C3;
+    #[derive(Component, Serialize, Deserialize)]
+    struct C4;
+    #[derive(Component, Serialize, Deserialize)]
+    struct C5;
+
+    #[test]
+    fn record_and_query_changed_at() {
+        let mut world = World::new();
+        let mut registry = ReplicationRegistry::default();
+        let (i0, _) = registry.init_component_fns::<C0>(&mut world);
+        let (i1, _) = registry.init_component_fns::<C1>(&mut world);
+        let (i2, _) = registry.init_component_fns::<C2>(&mut world);
+        let (i3, _) = registry.init_component_fns::<C3>(&mut world);
+        let (i4, _) = registry.init_component_fns::<C4>(&mut world);
+        let (i5, _) = registry.init_component_fns::<C5>(&mut world);
+
+        let mut tracked = TicksTracked::default();
+        assert_eq!(tracked.changed_at(i0), None);
+
+        // Insert out of order and past the inline capacity of 4.
+        tracked.record_changed(i4, RepliconTick::new(40));
+        tracked.record_changed(i1, RepliconTick::new(10));
+        tracked.record_changed(i3, RepliconTick::new(30));
+        tracked.record_changed(i0, RepliconTick::new(5));
+        tracked.record_changed(i2, RepliconTick::new(20));
+
+        assert_eq!(tracked.changed_at(i0), Some(RepliconTick::new(5)));
+        assert_eq!(tracked.changed_at(i1), Some(RepliconTick::new(10)));
+        assert_eq!(tracked.changed_at(i2), Some(RepliconTick::new(20)));
+        assert_eq!(tracked.changed_at(i3), Some(RepliconTick::new(30)));
+        assert_eq!(tracked.changed_at(i4), Some(RepliconTick::new(40)));
+        assert_eq!(tracked.changed_at(i5), None);
+
+        // Overwrite an existing entry.
+        tracked.record_changed(i2, RepliconTick::new(99));
+        assert_eq!(tracked.changed_at(i2), Some(RepliconTick::new(99)));
+
+        tracked.clear();
+        for index in [i0, i1, i2, i3, i4, i5] {
+            assert_eq!(tracked.changed_at(index), None);
+        }
     }
 }

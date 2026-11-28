@@ -168,6 +168,10 @@ name = "stats"
 required-features = ["client_diagnostics", "client", "server"]
 
 [[test]]
+name = "tick_changes"
+required-features = ["client", "server"]
+
+[[test]]
 name = "userdata"
 required-features = ["client", "server"]
 

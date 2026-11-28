@@ -56,6 +56,7 @@ use crate::{
         },
     },
 };
+use allow_disabling::AllowDisabling;
 use entity_holders::{ClientIndex, ClientSlots, EntityHolders};
 use related_entities::RelatedEntities;
 use removal_buffer::RemovalBuffer;
@@ -64,7 +65,7 @@ use replication_messages::{
 };
 use replication_query::ReplicationQuery;
 use server_tick::ServerTick;
-use tick_changes::TickChanges;
+use tick_changes::{TickChanges, TicksTracked};
 use visibility::{MayHaveDenyEntries, client_visibility::ClientVisibility};
 
 #[cfg(feature = "op_counters")]
@@ -836,7 +837,7 @@ fn collect_removals(
 /// candidate `(entity, client)` pairs:
 ///
 /// 1. The scan fills [`TickChanges::changed`] and per-component change ticks in
-///    [`TickChanges::views`]; structural observers fill [`TickChanges::structural`] and
+///    [`TicksTracked`]; structural observers fill [`TickChanges::structural`] and
 ///    [`TickChanges::new`] between passes.
 /// 2. Per-client sources enumerate pairs for each client in the pass: re-evaluations
 ///    ([`ClientPending::reevaluate_all`]), visibility changes
@@ -868,7 +869,12 @@ fn collect_changes(
         ResMut<RemovalBuffer>,
     ),
     (mut changes, mut holders): (ResMut<TickChanges>, ResMut<EntityHolders>),
-    (slots, signatures, mut ops): (Res<ClientSlots>, Query<&Signature>, OpsParam),
+    (slots, signatures, mut tracked, mut ops): (
+        Res<ClientSlots>,
+        Query<&Signature>,
+        Query<'_, '_, &'static mut TicksTracked, AllowDisabling>,
+        OpsParam,
+    ),
     mut clients: Query<ClientData>,
     (mut client_buffer, mut indices_buffer, mut entities_buffer, mut pending_buffer, mut seen): (
         Local<Vec<Entity>>,
@@ -902,18 +908,26 @@ fn collect_changes(
         };
         for entity in archetype.entities() {
             ops.record(ReplicationOp::ScannedEntity, 1);
-            let mut entity_changed = false;
-            for component in &component_storages {
+            let mut components = component_storages.iter();
+            let Some(first_changed) = components.find(|component| {
+                // SAFETY: entity belongs to the archetype this storage was resolved for.
+                let (_, ticks) = unsafe { component.storage.get(entity.id(), entity.table_row()) };
+                ticks.is_changed(last_tick, **change_tick)
+            }) else {
+                continue;
+            };
+            let mut entity_tracked = tracked
+                .get_mut(entity.id())
+                .expect("replicated entities always have `TicksTracked`");
+            entity_tracked.record_changed(first_changed.component_index, **server_tick);
+            for component in components {
                 // SAFETY: entity belongs to the archetype this storage was resolved for.
                 let (_, ticks) = unsafe { component.storage.get(entity.id(), entity.table_row()) };
                 if ticks.is_changed(last_tick, **change_tick) {
-                    changes.record_changed(entity.id(), component.component_index, **server_tick);
-                    entity_changed = true;
+                    entity_tracked.record_changed(component.component_index, **server_tick);
                 }
             }
-            if entity_changed {
-                changes.changed.push(entity.id());
-            }
+            changes.changed.push(entity.id());
         }
     }
 
@@ -947,7 +961,7 @@ fn collect_changes(
         replication_storage: &mut replication_storage,
         serialized: &mut serialized,
         holders: &mut holders,
-        changes: &changes,
+        tracked: &tracked,
         server_tick: **server_tick,
         pass,
         component_storages: &mut component_storages,
@@ -1148,7 +1162,7 @@ impl<'a> ClientPass<'a> {
 }
 
 /// Shared state for [`collect_pair`] during [`collect_changes`].
-struct CollectCtx<'w, 's, 'a> {
+struct CollectCtx<'w, 's, 'tw, 'ts, 'a> {
     entities: &'a Entities,
     archetypes: &'a Archetypes,
     query: &'a ReplicationQuery<'w, 's>,
@@ -1160,14 +1174,14 @@ struct CollectCtx<'w, 's, 'a> {
     replication_storage: &'a mut ReplicationStorage,
     serialized: &'a mut SerializedData,
     holders: &'a mut EntityHolders,
-    changes: &'a TickChanges,
+    tracked: &'a Query<'tw, 'ts, &'static mut TicksTracked, AllowDisabling>,
     server_tick: RepliconTick,
     pass: u64,
     component_storages: &'a mut SmallVec<[ComponentMetadata<'w>; 8]>,
     ops: &'a mut OpsSink,
 }
 
-impl CollectCtx<'_, '_, '_> {
+impl CollectCtx<'_, '_, '_, '_, '_> {
     /// Resolves an entity's replicated components into [`Self::component_storages`] and
     /// returns its location, or `None` when the entity is despawned or no longer replicated.
     fn resolve(&mut self, entity: Entity) -> Option<EntityLocation> {
@@ -1288,8 +1302,10 @@ fn collect_pair_components(
                 && entity_ticks.components.contains(component_index)
             {
                 let unacknowledged = ctx
-                    .changes
-                    .changed_at(entity, component_index)
+                    .tracked
+                    .get(entity)
+                    .ok()
+                    .and_then(|tracked| tracked.changed_at(component_index))
                     .is_some_and(|changed_at| changed_at.is_newer(entity_ticks.server_tick));
                 if component_lifetime.is_some()
                     || rule.mode == ReplicationMode::Once
@@ -1552,6 +1568,7 @@ fn reset(
     mut related_entities: ResMut<RelatedEntities>,
     mut may_have_deny_entries: ResMut<MayHaveDenyEntries>,
     clients: Query<Entity, With<ConnectedClient>>,
+    mut tracked: Query<&mut TicksTracked, AllowDisabling>,
     mut message_buffer: ResMut<MessageBuffer>,
 ) {
     messages.clear();
@@ -1560,6 +1577,9 @@ fn reset(
     message_buffer.clear();
     related_entities.clear();
     may_have_deny_entries.clear();
+    for mut entity_tracked in &mut tracked {
+        entity_tracked.clear();
+    }
     for client in &clients {
         commands.entity(client).despawn();
     }
@@ -1725,18 +1745,6 @@ pub struct ReplicatePriority(pub f32);
 #[derive(Component, Reflect, Deref, DerefMut, Default, Debug, Clone)]
 pub struct PriorityMap(EntityHashMap<f32>);
 
-/// Marker for entities stored in [`ClientTicks`].
-///
-/// Marked as required for [`Replicated`] by [`ServerPlugin`].
-///
-/// Despawned entities with [`Replicated`] are automatically removed
-/// from all [`ClientTicks`] during [`collect_despawns`].
-///
-/// If [`Replicated`] was removed before despawning, the despawn is not
-/// replicated, so this marker is used to clean up [`ClientTicks`].
-#[derive(Component, Default)]
-struct TicksTracked;
-
 /// Value of the [`ServerPlugin::track_mutate_messages`].
 #[derive(Resource, Deref, Default, Debug, Clone, Copy)]
 struct TrackMutateMessages(bool);
@@ -1830,6 +1838,66 @@ mod tests {
         app.world_mut().entity_mut(entity).insert(Extra);
         let changes = app.world().resource::<TickChanges>();
         assert!(changes.structural.contains(&entity));
+    }
+
+    #[test]
+    fn despawn_reused_index_starts_with_empty_ticks_tracked() {
+        #[derive(Component, serde::Deserialize, serde::Serialize)]
+        struct TrackedValue(u32);
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            StatesPlugin,
+            RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+        ))
+        .replicate::<TrackedValue>()
+        .finish();
+        app.world_mut()
+            .resource_mut::<NextState<ServerState>>()
+            .set(ServerState::Running);
+        app.update();
+
+        let component_index =
+            app.world_mut()
+                .resource_scope(|world, mut registry: Mut<ReplicationRegistry>| {
+                    registry.init_component_fns::<TrackedValue>(world).0
+                });
+
+        let old = app.world_mut().spawn((Replicated, TrackedValue(1))).id();
+        app.update();
+        app.world_mut().get_mut::<TrackedValue>(old).unwrap().0 = 2;
+        app.update();
+        assert!(
+            app.world()
+                .get::<TicksTracked>(old)
+                .unwrap()
+                .changed_at(component_index)
+                .is_some()
+        );
+
+        app.world_mut().despawn(old);
+        // Bevy buffers up to 128 freed entities locally before returning them to the allocator.
+        let dummies: Vec<_> = (0..128)
+            .map(|_| app.world_mut().spawn_empty().id())
+            .collect();
+        for dummy in dummies {
+            app.world_mut().despawn(dummy);
+        }
+        let new = (0..128)
+            .find_map(|_| {
+                let entity = app.world_mut().spawn((Replicated, TrackedValue(10))).id();
+                (entity.index_u32() == old.index_u32()).then_some(entity)
+            })
+            .expect("freed entity index should be reused after flushing local free list");
+        assert_ne!(new, old);
+        assert_eq!(
+            app.world()
+                .get::<TicksTracked>(new)
+                .unwrap()
+                .changed_at(component_index),
+            None
+        );
     }
 
     #[cfg(feature = "client")]
